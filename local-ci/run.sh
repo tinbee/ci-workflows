@@ -625,10 +625,29 @@ try_lock() { # <fd>: 0 when the open file on <fd> is now locked by this shell
   perl -MFcntl=:flock -e 'open(my $h, ">&=", $ARGV[0]) or exit 2; flock($h, LOCK_EX | LOCK_NB) or exit 1' "$1"
 }
 
-exec 8>>"$locks/run-$ns"
-# ns ends in this shell's pid, which no live process shares, so nothing else holds this; a
-# failure here is a broken lock, not a busy one.
-try_lock 8 || die "could not lock $locks/run-$ns"
+# Between this run creating its lock file and locking it, the file is free and labels nothing,
+# so another run's sweep (below) can lock it for a moment and remove it. So this waits for the
+# lock (a sweep holds one only while it removes what it found), then checks that the file it
+# locked is still the one at the path, and starts again on a new file if a sweep removed it.
+own_lock() {
+  perl -MFcntl=:flock -e '
+    open(my $h, ">&=", $ARGV[0]) or exit 2;
+    $SIG{ALRM} = sub { exit 1 };
+    alarm 30;
+    flock($h, LOCK_EX) or exit 1;
+    my @held = stat($h);
+    my @path = stat($ARGV[1]);
+    exit((@path && $held[0] == $path[0] && $held[1] == $path[1]) ? 0 : 3);' 8 "$locks/run-$ns"
+}
+lock_rc=1
+for _ in 1 2 3 4 5; do
+  exec 8>>"$locks/run-$ns"
+  lock_rc=0
+  own_lock || lock_rc=$?
+  [ "$lock_rc" -eq 3 ] || break
+  exec 8>&-
+done
+[ "$lock_rc" -eq 0 ] || die "could not lock $locks/run-$ns"
 
 # --- sweep: what runs that died uncleanly left behind -----------------------------------------
 # cleanup removes a run's containers, networks and volumes on its EXIT trap, which a SIGKILL, a
@@ -1123,7 +1142,8 @@ prepare_job() {
 # so jobs run side by side; a `die` here ends this job, not the run.
 execute_job() {
   local net="$ns-job-$job" name image ready ok after checks_image no_proxy=localhost,127.0.0.1
-  local names=() images=() tmpfss=() aliases=() job_flags=() i f job_exit tmpfs tmpfs_flags
+  local names=() images=() tmpfss=() vols=() aliases=() job_flags=() i f job_exit tmpfs tmpfs_flags
+  local probe shipped
   local log="$work/$job.checks.log" proxy_log="$work/$job.proxy.log"
   after="$(input after)"
   checks_image="$(cat "$work/image-$job")"
@@ -1144,17 +1164,30 @@ execute_job() {
     must_match "service image" "$image" '^[A-Za-z0-9][A-Za-z0-9._/:@-]*$'
     names+=("$name")
     images+=("$image")
-    # Each path the image declares a VOLUME at gets a tmpfs instead: a test database is
-    # throwaway, is faster in memory, and a VOLUME would otherwise be an anonymous volume on
-    # disk for every run (`rm -v` removes it, unless the run never gets to its cleanup).
-    # Inspected here, so the image is pulled here if the host does not have it yet.
+    # A path the image declares a VOLUME at, and ships nothing in, gets a tmpfs: a test
+    # database is throwaway, is faster in memory, and would otherwise be an anonymous volume on
+    # disk for every run. One the image does ship files in keeps its anonymous volume, which
+    # starts with those files where a tmpfs would start empty (`rm -v`, and the sweep, remove
+    # it). What is there is read from a container created and never started, so the image
+    # needs no shell.
     docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null \
       || die "could not pull $image for service $name of job $job"
-    tmpfs=""
+    vols=()
     while IFS= read -r f; do
       [[ "$f" =~ ^/[A-Za-z0-9._/-]*$ ]] || die "service $name's image $image declares a VOLUME at '$f', which is not a plain path"
-      tmpfs="${tmpfs:+$tmpfs }$f"
+      vols+=("$f")
     done < <(docker image inspect -f '{{json .Config.Volumes}}' "$image" | jq -r '(. // {}) | keys[]')
+    tmpfs=""
+    if [ ${#vols[@]} -gt 0 ]; then
+      probe="$(docker create --label "local-ci.run=$ns" --label "local-ci.job=$job" "$image")" \
+        || die "could not create a container of $image for service $name of job $job"
+      for f in "${vols[@]}"; do
+        # An empty directory lists as `./` alone; a path the image lacks, as nothing.
+        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar -tf - 2>/dev/null)" || shipped=""
+        if [ -z "$shipped" ] || [ "$shipped" = "./" ]; then tmpfs="${tmpfs:+$tmpfs }$f"; fi
+      done
+      docker rm -f -v "$probe" >/dev/null 2>&1 || true
+    fi
     tmpfss+=("$tmpfs")
     aliases+=(--network-alias "$name")
     no_proxy="$no_proxy,$name"

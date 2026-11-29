@@ -19,8 +19,9 @@ deleted result does not lose.
 A pre-push hook refuses a branch whose tip has not passed or been accepted
 (`git push --no-verify` skips it).
 
-While a run is going, `state.json` beside the result says where it is: `phase` (`preparing`,
-`modules`, `images`, `checks`, `review`, then `done` with `exit` and `finished`), plus the
+While a run is going, `state.json` beside the result says where it is: `phase` (`waiting`,
+only while it waits for a run slot, then `preparing`, `modules`, `images`, `checks`, `review`,
+then `done` with `exit` and `finished`), plus the
 run's `pid` and `ns`, the label on every container and network it starts, and, from
 `modules` to `checks`, the ci.yml `job` being worked on. `branch` is the branch the commit
 was on when the run started (`<branch>~<n>` behind its tip), kept for after a squash-merge
@@ -41,8 +42,10 @@ serialises the jobs within one run.
 
 **A run leaves nothing behind**, however it ends:
 
-- A service gets a `--tmpfs` at each path its image declares a `VOLUME` at, so a database
-  writes nothing to disk (and runs in memory), and every container removal is `docker rm -v`.
+- A service gets a `--tmpfs` at each path its image declares a `VOLUME` at and ships no files
+  in, so a database writes nothing to disk (and runs in memory). A `VOLUME` the image does ship
+  files in keeps its anonymous volume, which starts with them. Every container removal is
+  `docker rm -v`, which takes those volumes with it.
 - Every run holds an `flock` on `<LOCAL_CI_LOCKS_DIR>/run-<ns>` for its whole life, and first
   removes the containers, networks and volumes labelled `local-ci.run` for any run whose lock
   it can take: a run killed, crashed or cut off by a Docker restart skipped its own cleanup.

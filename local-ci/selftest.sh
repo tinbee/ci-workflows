@@ -52,7 +52,8 @@ cp "$ROOT/.github/workflows/go-ci.yml" "$ROOT/.github/workflows/node-pnpm-ci.yml
 #                   changed-file list, and answers as the review container does
 #   run -i, other   (the package fetch): reads its stdin
 #   run -d          also appends its arguments to detached.log (the services' --tmpfs flags)
-#   image inspect   of .Config.Volumes: postgres images declare /var/lib/postgresql/data
+#   image inspect   of .Config.Volumes: postgres images declare /var/lib/postgresql/data, seeded
+#                   ones /seed (cp finds a file there) and /scratch (empty)
 #   ps/network ls/volume ls  with a .Label format: the run labels in FAKE_STATE/labels (the
 #                   sweep's view of the host); filtered by local-ci.run=<ns>: one id, c:<ns>,
 #                   n:<ns> or v:<ns>
@@ -72,6 +73,13 @@ labelled() { # <prefix> <args...>: the id of what a local-ci.run=<ns> filter sel
 }
 case "$sub" in
   ps) labelled c "$@" ;;
+  create) echo probe ;;
+  cp)
+    # What the image ships at a VOLUME: files under /seed, nothing anywhere else.
+    d="$(mktemp -d)"
+    case "$1" in *:/seed/.) echo shipped >"$d/f" ;; esac
+    tar -cf - -C "$d" .
+    rm -rf "$d" ;;
   rm) echo "rm $*" >>"$FAKE_STATE/removed.log" ;;
   network | volume)
     case "$1" in
@@ -83,7 +91,11 @@ case "$sub" in
     ref="${!#}"
     case "$*" in
       *Volumes*)
-        case "$ref" in postgres*) echo '{"/var/lib/postgresql/data":{}}' ;; *) echo null ;; esac
+        case "$ref" in
+          postgres*) echo '{"/var/lib/postgresql/data":{}}' ;;
+          seeded*) echo '{"/seed":{},"/scratch":{}}' ;;
+          *) echo null ;;
+        esac
         exit 0 ;;
     esac
     case "$ref" in
@@ -152,7 +164,8 @@ export LOCAL_CI_CLAUDE_TOKEN=fake LOCAL_CI_SHARED="$SHARED" LOCAL_CI_LOCKS_DIR="
 #   back   inline, inputs: [backend/]
 #   web    node-pnpm-ci, inputs: [frontend/, package.json, pnpm-lock.yaml], after: scripts/after.sh
 #   cmp    inline, inputs: [backend], base: true
-#   plain  inline, no inputs: runs every time, as before; services db (postgres) and cache
+#   plain  inline, no inputs: runs every time, as before; services db (postgres), cache (no
+#          VOLUME) and seed (a VOLUME with files, one without)
 REPO="$WORK/repo"
 mkdir -p "$REPO/.github/workflows" "$REPO/backend" "$REPO/frontend" "$REPO/scripts"
 cd "$REPO"
@@ -180,7 +193,7 @@ LOCAL_CI_YML='jobs:
   back: { inputs: [backend/] }
   web: { inputs: [frontend/, package.json, pnpm-lock.yaml], after: scripts/after.sh }
   cmp: { inputs: [backend], base: true }
-  plain: { services: { db: { image: "postgres:17" }, cache: { image: "redis:8" } } }
+  plain: { services: { db: { image: "postgres:17" }, cache: { image: "redis:8" }, seed: { image: "seeded:1" } } }
 '
 printf '%s' "$LOCAL_CI_YML" >.local-ci.yml
 echo '{"name":"consumer","packageManager":"pnpm@10.0.0"}' >package.json
@@ -525,6 +538,10 @@ if grep -- '--name .*-plain-cache ' "$FAKE_STATE/detached.log" | grep -q -- --tm
 else ok; fi
 # An image that declares no VOLUME is no error (jq on `null`), in any run so far.
 if grep -rq 'jq: error' "$LOG"; then fail "a jq error in the run: $(grep -m1 'jq: error' "$LOG")"; else ok; fi
+# A VOLUME the image ships files in keeps them (no tmpfs); its empty one gets a tmpfs.
+seedline="$(grep -- '--name .*-plain-seed ' "$FAKE_STATE/detached.log" | tail -1)"
+case "$seedline" in *"--tmpfs /scratch "*) ok ;; *) fail "an empty VOLUME of a seeded image got no tmpfs: $seedline" ;; esac
+case "$seedline" in *"--tmpfs /seed "*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
 # A run removes its own lock file on the way out.
 is "no run lock file left by finished runs" "$(find "$WORK/locks" -name 'run-*' | wc -l | tr -d ' ')" 0
 
