@@ -28,19 +28,30 @@ deletes it and no ref names the commit any more. To cancel a run: TERM the pid
 and `docker rm -f -v` the containers labelled `local-ci.run=<ns>` (bash defers the TERM until
 the running command ends; removing the containers ends it). confleet's Local CI page reads these.
 
-**At most `LOCAL_CI_MAX_RUNS` runs (default 2) go at once on one host**; the rest wait for a
+**At most `LOCAL_CI_MAX_RUNS` runs (default 2) go at once on one host** (per user, as the locks
+live under `$HOME`); the rest wait for a
 slot, saying which repo and commit hold each one. Runs at once share the same CPUs, so they
 finish no sooner than in turn, and a starved run fails timing-sensitive tests that pass alone
 (ci-workflows#91). A run takes its slot once its config has been read and checked, before any
 image, module or container, and holds it to its exit, review included. A slot is an `flock` on
-`<LOCAL_CI_SLOTS_DIR>/<n>` (default `~/.cache/local-ci/slots`) that the kernel releases when
+`<LOCAL_CI_LOCKS_DIR>/slot-<n>` (default `~/.cache/local-ci/locks`) that the kernel releases when
 the run's process and its children end, however they end, so a killed run never leaves a slot
 taken. Raise the limit on a bigger machine; `LOCAL_CI_PARALLEL=0` is the other knob, and
 serialises the jobs within one run.
 
-Every container a run removes is removed with its anonymous volumes (`docker rm -v`), so a
-service such as Postgres, whose image declares a `VOLUME`, leaves nothing behind. Volumes left
-by runs before that change can be listed with `docker volume ls -qf dangling=true`.
+**A run leaves nothing behind**, however it ends:
+
+- A service gets a `--tmpfs` at each path its image declares a `VOLUME` at, so a database
+  writes nothing to disk (and runs in memory), and every container removal is `docker rm -v`.
+- Every run holds an `flock` on `<LOCAL_CI_LOCKS_DIR>/run-<ns>` for its whole life, and first
+  removes the containers, networks and volumes labelled `local-ci.run` for any run whose lock
+  it can take: a run killed, crashed or cut off by a Docker restart skipped its own cleanup.
+  A run from before these locks has no lock file, and counts as over when the pid its `ns`
+  ends in is gone. It says `removed what run <ns> left behind` for each.
+
+Anonymous volumes left by runs before this can be listed with
+`docker volume ls -qf dangling=true`. The shared caches (the pnpm store volume, the Go module
+cache) grow on purpose and are not a run's to remove.
 
 ## What runs
 

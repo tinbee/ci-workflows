@@ -614,6 +614,8 @@ trap 'exit 130' INT
 #             sooner than in turn, starved timing-sensitive tests into false failures and
 #             stalled the desktop. A run waits for a slot once its config is read and checked,
 #             and holds it through the images, modules, checks and review.
+#
+# Both live under $HOME, so the limit is per user of the host, which on a workstation is the host.
 max_runs="${LOCAL_CI_MAX_RUNS:-2}"
 must_match "LOCAL_CI_MAX_RUNS" "$max_runs" '^[1-9][0-9]{0,2}$'
 locks="${LOCAL_CI_LOCKS_DIR:-$HOME/.cache/local-ci/locks}"
@@ -664,6 +666,15 @@ done < <({
   docker network ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
   docker volume ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
 } 2>/dev/null | sort -u)
+# And the lock files of runs that ended before labelling anything (killed while waiting for a
+# slot): nothing above names them. Only a free one, so a run between taking its lock and
+# labelling its first resource keeps its file.
+for f in "$locks"/run-*; do
+  [ -e "$f" ] && [ "$f" != "$locks/run-$ns" ] || continue
+  exec 7>>"$f"
+  if try_lock 7; then rm -f "$f"; fi
+  exec 7>&-
+done
 
 # --- a slot ----------------------------------------------------------------------------------
 take_slot() { # <file>: 0 when this shell now holds its lock on fd 9
@@ -1143,7 +1154,7 @@ execute_job() {
     while IFS= read -r f; do
       [[ "$f" =~ ^/[A-Za-z0-9._/-]*$ ]] || die "service $name's image $image declares a VOLUME at '$f', which is not a plain path"
       tmpfs="${tmpfs:+$tmpfs }$f"
-    done < <(docker image inspect -f '{{json .Config.Volumes}}' "$image" | jq -r 'keys[]?')
+    done < <(docker image inspect -f '{{json .Config.Volumes}}' "$image" | jq -r '(. // {}) | keys[]')
     tmpfss+=("$tmpfs")
     aliases+=(--network-alias "$name")
     no_proxy="$no_proxy,$name"

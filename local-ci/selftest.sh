@@ -523,6 +523,8 @@ fi
 if grep -- '--name .*-plain-cache ' "$FAKE_STATE/detached.log" | grep -q -- --tmpfs; then
   fail "a service with no VOLUME got a tmpfs"
 else ok; fi
+# An image that declares no VOLUME is no error (jq on `null`), in any run so far.
+if grep -rq 'jq: error' "$LOG"; then fail "a jq error in the run: $(grep -m1 'jq: error' "$LOG")"; else ok; fi
 # A run removes its own lock file on the way out.
 is "no run lock file left by finished runs" "$(find "$WORK/locks" -name 'run-*' | wc -l | tr -d ' ')" 0
 
@@ -587,6 +589,8 @@ printf '%s\n' "local-ci-legacy-$gone" "local-ci-alive-$$" "local-ci-held-$gone" 
   "not-ours-$gone" "local-ci-free-$gone" >"$FAKE_STATE/labels"
 hold "$LOCKS/run-local-ci-held-$gone"
 : >"$LOCKS/run-local-ci-free-$gone"
+# A run killed before it labelled anything leaves a lock file and nothing else.
+: >"$LOCKS/run-local-ci-unlabelled-$gone"
 : >"$FAKE_STATE/removed.log"
 change "sweep" other.txt
 run_on "$SHA"
@@ -607,6 +611,7 @@ done
 is "a free lock is swept once, though listed twice" "$(grep -c "^rm -f -v c:local-ci-free-$gone$" "$FAKE_STATE/removed.log")" 1
 if [ -e "$LOCKS/run-local-ci-free-$gone" ]; then fail "a swept run's lock file is still there"; else ok; fi
 if [ -e "$LOCKS/run-local-ci-held-$gone" ]; then ok; else fail "a live run's lock file was removed"; fi
+if [ -e "$LOCKS/run-local-ci-unlabelled-$gone" ]; then fail "a free lock file with no resources is still there"; else ok; fi
 rm -f "$LOCKS/run-local-ci-held-$gone"
 
 echo "selftest: $PASSED passed, $FAILED failed"
