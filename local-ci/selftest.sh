@@ -77,7 +77,11 @@ case "$sub" in
   cp)
     # What the image ships at a VOLUME: files under /seed, nothing anywhere else.
     d="$(mktemp -d)"
-    case "$1" in *:/seed/.) echo shipped >"$d/f" ;; esac
+    # And /unreadable, where the copy fails: unknown, so it must not get a tmpfs either.
+    case "$1" in
+      *:/seed/.) echo shipped >"$d/f" ;;
+      *:/unreadable/.) rm -rf "$d"; exit 1 ;;
+    esac
     tar -cf - -C "$d" .
     rm -rf "$d" ;;
   rm) echo "rm $*" >>"$FAKE_STATE/removed.log" ;;
@@ -93,7 +97,7 @@ case "$sub" in
       *Volumes*)
         case "$ref" in
           postgres*) echo '{"/var/lib/postgresql/data":{}}' ;;
-          seeded*) echo '{"/seed":{},"/scratch":{}}' ;;
+          seeded*) echo '{"/seed":{},"/scratch":{},"/unreadable":{}}' ;;
           *) echo null ;;
         esac
         exit 0 ;;
@@ -542,6 +546,7 @@ if grep -rq 'jq: error' "$LOG"; then fail "a jq error in the run: $(grep -m1 'jq
 seedline="$(grep -- '--name .*-plain-seed ' "$FAKE_STATE/detached.log" | tail -1)"
 case "$seedline" in *"--tmpfs /scratch "*) ok ;; *) fail "an empty VOLUME of a seeded image got no tmpfs: $seedline" ;; esac
 case "$seedline" in *"--tmpfs /seed "*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
+case "$seedline" in *"--tmpfs /unreadable "*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
 # A run removes its own lock file on the way out.
 is "no run lock file left by finished runs" "$(find "$WORK/locks" -name 'run-*' | wc -l | tr -d ' ')" 0
 

@@ -1182,9 +1182,11 @@ execute_job() {
       probe="$(docker create --label "local-ci.run=$ns" --label "local-ci.job=$job" "$image")" \
         || die "could not create a container of $image for service $name of job $job"
       for f in "${vols[@]}"; do
-        # An empty directory lists as `./` alone; a path the image lacks, as nothing.
-        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar -tf - 2>/dev/null)" || shipped=""
-        if [ -z "$shipped" ] || [ "$shipped" = "./" ]; then tmpfs="${tmpfs:+$tmpfs }$f"; fi
+        # Only a directory read as empty (it lists as `./` alone) gets a tmpfs. Anything else,
+        # including a probe that failed, keeps the volume: a tmpfs over files the image ships
+        # breaks the service, where a volume merely costs disk until it is removed.
+        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar -tf - 2>/dev/null)" || shipped="(could not read)"
+        if [ "$shipped" = "./" ]; then tmpfs="${tmpfs:+$tmpfs }$f"; fi
       done
       docker rm -f -v "$probe" >/dev/null 2>&1 || true
     fi
