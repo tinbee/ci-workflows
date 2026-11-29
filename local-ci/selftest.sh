@@ -51,15 +51,57 @@ cp "$ROOT/.github/workflows/go-ci.yml" "$ROOT/.github/workflows/node-pnpm-ci.yml
 #   run, review     (the local-ci-review image): appends the sha to reviewed.log, keeps the
 #                   changed-file list, and answers as the review container does
 #   run -i, other   (the package fetch): reads its stdin
+#   run -d          also appends its arguments to detached.log (the services' --tmpfs flags)
+#   image inspect   of .Config.Volumes: postgres images declare /var/lib/postgresql/data, seeded
+#                   ones /seed (cp finds a file there) and /scratch (empty)
+#   ps/network ls/volume ls  with a .Label format: the run labels in FAKE_STATE/labels (the
+#                   sweep's view of the host); filtered by local-ci.run=<ns>: one id, c:<ns>,
+#                   n:<ns> or v:<ns>
+#   rm, network rm, volume rm  append what they were given to removed.log
 cat >"$WORK/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
 sub="$1"
 shift
+labelled() { # <prefix> <args...>: the id of what a local-ci.run=<ns> filter selects
+  local p="$1" a
+  shift
+  case "$*" in *'.Label'*) cat "$FAKE_STATE/labels" 2>/dev/null || true; return 0 ;; esac
+  for a in "$@"; do
+    case "$a" in label=local-ci.run=*) echo "$p:${a#label=local-ci.run=}" ;; esac
+  done
+}
 case "$sub" in
+  ps) labelled c "$@" ;;
+  create) echo probe ;;
+  cp)
+    # What the image ships at a VOLUME: files under /seed, nothing anywhere else.
+    d="$(mktemp -d)"
+    # And /unreadable, where the copy fails: unknown, so it must not get a tmpfs either.
+    case "$1" in
+      *:/seed/.) echo shipped >"$d/f" ;;
+      *:/unreadable/.) rm -rf "$d"; exit 1 ;;
+    esac
+    tar -cf - -C "$d" .
+    rm -rf "$d" ;;
+  rm) echo "rm $*" >>"$FAKE_STATE/removed.log" ;;
+  network | volume)
+    case "$1" in
+      ls) shift; labelled "${sub:0:1}" "$@" ;;
+      rm) shift; echo "$sub rm $*" >>"$FAKE_STATE/removed.log" ;;
+    esac ;;
   image)
     [ "$1" = inspect ] || exit 0
     ref="${!#}"
+    case "$*" in
+      *Volumes*)
+        case "$ref" in
+          postgres*) echo '{"/var/lib/postgresql/data":{}}' ;;
+          seeded*) echo '{"/seed":{},"/scratch":{},"/unreadable":{}}' ;;
+          *) echo null ;;
+        esac
+        exit 0 ;;
+    esac
     case "$ref" in
       sha256:*) content="${ref#sha256:}" content="${content%.*}" ;; # an id this fake gave out
       *) content="$(printf '%s %s' "$ref" "${FAKE_IMAGE_SALT:-}" | git hash-object --stdin)" ;;
@@ -105,6 +147,7 @@ case "$sub" in
     elif [ "$interactive" = 1 ]; then
       cat >/dev/null
     elif [ "$detach" = 1 ]; then
+      echo "$*" >>"$FAKE_STATE/detached.log"
       echo fake-container
     fi ;;
   *) ;;
@@ -115,15 +158,18 @@ export PATH="$WORK/bin:$PATH"
 # Only what each test sets: a LOCAL_CI_NO_REUSE or LOCAL_CI_PARALLEL the caller exported would
 # change what is being tested.
 unset LOCAL_CI_NO_REUSE LOCAL_CI_PARALLEL LOCAL_CI_MODEL LOCAL_CI_EFFORT LOCAL_CI_GOMODCACHE \
-  LOCAL_CI_RULES_REF LOCAL_CI_RULES_REPO FAKE_IMAGE_SALT FAKE_REVIEW_BLOCKING
-export LOCAL_CI_CLAUDE_TOKEN=fake LOCAL_CI_SHARED="$SHARED"
+  LOCAL_CI_RULES_REF LOCAL_CI_RULES_REPO FAKE_IMAGE_SALT FAKE_REVIEW_BLOCKING LOCAL_CI_MAX_RUNS
+# Its own locks, never the host's: a real run on this machine must not wait on these, nor
+# these on it.
+export LOCAL_CI_CLAUDE_TOKEN=fake LOCAL_CI_SHARED="$SHARED" LOCAL_CI_LOCKS_DIR="$WORK/locks"
 
 # --- the consumer -------------------------------------------------------------------------------
 # Four jobs, the reusable ones first, so a run that skips a job also shifts the ones after it:
 #   back   inline, inputs: [backend/]
 #   web    node-pnpm-ci, inputs: [frontend/, package.json, pnpm-lock.yaml], after: scripts/after.sh
 #   cmp    inline, inputs: [backend], base: true
-#   plain  inline, no inputs: runs every time, as before
+#   plain  inline, no inputs: runs every time, as before; services db (postgres), cache (no
+#          VOLUME) and seed (a VOLUME with files, one without)
 REPO="$WORK/repo"
 mkdir -p "$REPO/.github/workflows" "$REPO/backend" "$REPO/frontend" "$REPO/scripts"
 cd "$REPO"
@@ -151,7 +197,7 @@ LOCAL_CI_YML='jobs:
   back: { inputs: [backend/] }
   web: { inputs: [frontend/, package.json, pnpm-lock.yaml], after: scripts/after.sh }
   cmp: { inputs: [backend], base: true }
-  plain: {}
+  plain: { services: { db: { image: "postgres:17" }, cache: { image: "redis:8" }, seed: { image: "seeded:1" } } }
 '
 printf '%s' "$LOCAL_CI_YML" >.local-ci.yml
 echo '{"name":"consumer","packageManager":"pnpm@10.0.0"}' >package.json
@@ -481,6 +527,114 @@ change "all inputs missing, again" other.txt
 run_on "$SHA"
 expect_rc "no input exists, again" 0
 expect_ran "no input exists, again" "$SHA" back
+
+# --- what a run leaves behind -------------------------------------------------------------------
+# Every container removal takes its anonymous volumes with it; the whole collection, not one call.
+if [ -s "$FAKE_STATE/removed.log" ] && ! grep '^rm ' "$FAKE_STATE/removed.log" | grep -qv '^rm -f -v '; then ok; else
+  fail "a container removal without -v: $(grep '^rm ' "$FAKE_STATE/removed.log" | grep -v '^rm -f -v ' | head -1)"
+fi
+# A service whose image declares a VOLUME runs with a tmpfs there; one that declares none gets none.
+if grep -q -- '--name .*-plain-db .*--tmpfs /var/lib/postgresql/data .*postgres:17$' "$FAKE_STATE/detached.log"; then ok; else
+  fail "the postgres service has no tmpfs over its VOLUME"
+fi
+if grep -- '--name .*-plain-cache ' "$FAKE_STATE/detached.log" | grep -q -- --tmpfs; then
+  fail "a service with no VOLUME got a tmpfs"
+else ok; fi
+# An image that declares no VOLUME is no error (jq on `null`), in any run so far.
+if grep -rq 'jq: error' "$LOG"; then fail "a jq error in the run: $(grep -m1 'jq: error' "$LOG")"; else ok; fi
+# A VOLUME the image ships files in keeps them (no tmpfs); its empty one gets a tmpfs.
+seedline="$(grep -- '--name .*-plain-seed ' "$FAKE_STATE/detached.log" | tail -1)"
+case "$seedline" in *"--tmpfs /scratch "*) ok ;; *) fail "an empty VOLUME of a seeded image got no tmpfs: $seedline" ;; esac
+case "$seedline" in *"--tmpfs /seed "*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
+case "$seedline" in *"--tmpfs /unreadable "*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
+# A run removes its own lock file on the way out.
+is "no run lock file left by finished runs" "$(find "$WORK/locks" -name 'run-*' | wc -l | tr -d ' ')" 0
+
+# --- locks --------------------------------------------------------------------------------------
+LOCKS="$WORK/locks"
+# hold <file>: a process holding that lock file, as a run holds its own; HOLDER is its pid.
+hold() {
+  bash -c 'exec 9>>"$1"
+    perl -MFcntl=:flock -e "open(my \$h, \">&=\", 9) or exit 2; flock(\$h, LOCK_EX | LOCK_NB) or exit 1" || exit 1
+    printf "other 0123456789ab (pid %s)\n" "$$" >"$1"
+    exec sleep 600' _ "$1" &
+  HOLDER=$!
+  for _ in $(seq 1 50); do grep -q other "$1" 2>/dev/null && return 0; sleep 0.1; done
+  echo "selftest: could not hold $1" >&2
+  exit 2
+}
+release() { kill -9 "$HOLDER" 2>/dev/null || true; wait "$HOLDER" 2>/dev/null || true; }
+free() { # <file>: 0 when nothing holds its lock
+  perl -MFcntl=:flock -e 'open(my $h, ">>", $ARGV[0]) or exit 2; flock($h, LOCK_EX | LOCK_NB) or exit 1' "$1"
+}
+
+# Every slot taken: the run waits, saying who holds it, and starts nothing until one is free.
+# The holder then dies by SIGKILL, with no cleanup, and that alone frees its slot.
+hold "$LOCKS/slot-1"
+change "slot: waits" other.txt
+( run_on "$SHA" LOCAL_CI_MAX_RUNS=1; echo "$RC" >"$WORK/slot-rc" ) &
+bg=$!
+for _ in $(seq 1 100); do
+  [ "$(jq -r .phase "$RESULTS/$SHA/state.json" 2>/dev/null)" = waiting ] && break
+  sleep 0.1
+done
+is "every slot taken: the run is waiting" "$(jq -r .phase "$RESULTS/$SHA/state.json" 2>/dev/null)" waiting
+is "nothing ran while waiting" "$(grep -c "^$SHA " "$FAKE_STATE/ran.log" || true)" 0
+release
+wait "$bg"
+RC="$(cat "$WORK/slot-rc")"
+expect_rc "after the holder was killed" 0
+expect_ran "after the holder was killed" "$SHA" plain
+if grep -qF "waiting for a run slot; all 1 are taken (other 0123456789ab (pid " "$LOG"; then ok; else
+  fail "the wait does not name who holds the slot"
+fi
+if free "$LOCKS/slot-1"; then ok; else fail "a finished run left its slot taken"; fi
+
+# Paired: one slot taken of two, so the run takes the other and does not wait.
+hold "$LOCKS/slot-1"
+change "slot: one free" other.txt
+run_on "$SHA" LOCAL_CI_MAX_RUNS=2
+release
+expect_rc "a free slot" 0
+if grep -q "waiting for a run slot" "$LOG"; then fail "a run waited with a slot free"; else ok; fi
+if grep -qF "${SHA:0:12}" "$LOCKS/slot-2"; then ok; else fail "the run did not take slot 2"; fi
+
+for bad in 0 abc -1 1000; do
+  lci LOCAL_CI_MAX_RUNS="$bad" -- --base main "$SHA"
+  if [ "$RC" -eq 3 ] && grep -qF "LOCAL_CI_MAX_RUNS '$bad'" "$LOG"; then ok; else fail "LOCAL_CI_MAX_RUNS=$bad: exit $RC"; fi
+done
+
+# --- the sweep: only what a run that is over left behind ----------------------------------------
+# 4194305 is above every pid_max (Linux's ceiling is 2^22, macOS's 99999): never a live pid.
+gone=4194305
+printf '%s\n' "local-ci-legacy-$gone" "local-ci-alive-$$" "local-ci-held-$gone" "local-ci-free-$gone" \
+  "not-ours-$gone" "local-ci-free-$gone" >"$FAKE_STATE/labels"
+hold "$LOCKS/run-local-ci-held-$gone"
+: >"$LOCKS/run-local-ci-free-$gone"
+# A run killed before it labelled anything leaves a lock file and nothing else.
+: >"$LOCKS/run-local-ci-unlabelled-$gone"
+: >"$FAKE_STATE/removed.log"
+change "sweep" other.txt
+run_on "$SHA"
+release
+rm -f "$FAKE_STATE/labels"
+expect_rc "a run that sweeps" 0
+swept() { grep -qx "$1" "$FAKE_STATE/removed.log"; }
+for what in "rm -f -v c:%s" "network rm n:%s" "volume rm v:%s"; do
+  # shellcheck disable=SC2059 # the format is the test's own
+  for gone_ns in "local-ci-legacy-$gone" "local-ci-free-$gone"; do
+    if swept "$(printf "$what" "$gone_ns")"; then ok; else fail "not swept: $(printf "$what" "$gone_ns")"; fi
+  done
+  # shellcheck disable=SC2059
+  for kept in "local-ci-alive-$$" "local-ci-held-$gone" "not-ours-$gone"; do
+    if swept "$(printf "$what" "$kept")"; then fail "swept a live or foreign run: $(printf "$what" "$kept")"; else ok; fi
+  done
+done
+is "a free lock is swept once, though listed twice" "$(grep -c "^rm -f -v c:local-ci-free-$gone$" "$FAKE_STATE/removed.log")" 1
+if [ -e "$LOCKS/run-local-ci-free-$gone" ]; then fail "a swept run's lock file is still there"; else ok; fi
+if [ -e "$LOCKS/run-local-ci-held-$gone" ]; then ok; else fail "a live run's lock file was removed"; fi
+if [ -e "$LOCKS/run-local-ci-unlabelled-$gone" ]; then fail "a free lock file with no resources is still there"; else ok; fi
+rm -f "$LOCKS/run-local-ci-held-$gone"
 
 echo "selftest: $PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

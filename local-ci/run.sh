@@ -35,6 +35,8 @@
 #      LOCAL_CI_MODEL (opus), LOCAL_CI_EFFORT (high): the review's model, as the label's.
 #      LOCAL_CI_GOMODCACHE (~/.cache/local-ci/gomod): where the host pre-fetches modules.
 #      LOCAL_CI_NO_REUSE=1: run every job, even one whose .local-ci.yml `inputs` match a pass.
+#      LOCAL_CI_MAX_RUNS (2): how many runs this host does at once; the rest wait for a slot.
+#      LOCAL_CI_LOCKS_DIR (~/.cache/local-ci/locks): the runs' and the slots' lock files.
 set -Eeuo pipefail
 # Any unplanned failure is "could not run". Without this, `set -e` exits with the failing
 # command's own status, and a 1 or 2 would read as "checks failed" or "blocking findings".
@@ -561,7 +563,7 @@ started="$(date -u +%FT%TZ)"
 
 # state.json, beside the result: where this run is, for anything watching runs live (confleet's
 # Local CI page). `pid` and `ns` (the label on every container this run starts) are what a
-# cancel needs: TERM to the pid, `docker rm -f` by label. `job`, during the checks, is the
+# cancel needs: TERM to the pid, `docker rm -f -v` by label. `job`, during the checks, is the
 # ci.yml job whose modules, image or checks the phase is. Written whole, via a rename.
 job=""
 state() { # <phase> [<exit code>]
@@ -579,16 +581,153 @@ cleanup() {
   local rc=$?
   job=""
   state "done" "$rc" 2>/dev/null || true
-  docker ps -aq --filter "label=local-ci.run=$ns" | xargs docker rm -f >/dev/null 2>&1 || true
+  # -v: a service image that declares a VOLUME (postgres) gets an anonymous one per container,
+  # which `rm -f` alone leaves behind on every run (one host had ~1,340). Named volumes, the
+  # pnpm store and this run's labelled copies, are not removed by -v.
+  docker ps -aq --filter "label=local-ci.run=$ns" | xargs docker rm -f -v >/dev/null 2>&1 || true
   docker network ls -q --filter "label=local-ci.run=$ns" | xargs docker network rm >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=local-ci.run=$ns" | xargs docker volume rm >/dev/null 2>&1 || true
   rm -rf "$work"
+  # Still holding its lock, so no sweep can be between taking it and removing this.
+  [ -z "${locks:-}" ] || rm -f "$locks/run-$ns"
 }
 trap cleanup EXIT
 # A cancel is a TERM. Bash defers it while a foreground command runs, so a cancel also removes
 # this run's containers, which ends that command; then this exits and cleanup records it.
 trap 'exit 143' TERM
 trap 'exit 130' INT
+
+# --- locks: this run's own, then a slot (at most LOCAL_CI_MAX_RUNS runs on this host at once) --
+# Two flock(2) locks on files in LOCAL_CI_LOCKS_DIR (~/.cache/local-ci/locks), each held through
+# a descriptor of this shell for the whole run. The kernel drops a flock when the last
+# descriptor on its open file closes, however the process ends (SIGKILL, a crash, a closed
+# terminal), so a lock is never left taken: no pid file to go stale. Children inherit both
+# descriptors, so a docker command still going after its run was killed keeps them until it
+# ends, which is right, as its container is still working. perl takes the locks because macOS
+# has no flock(1); a lock belongs to the open file, which this shell keeps open after perl exits.
+#
+#   run-<ns>  fd 8, taken first, before this run creates anything labelled local-ci.run=<ns>.
+#             Free means that run is over, which is how the sweep below finds what dead runs
+#             left behind.
+#   slot-<n>  fd 9, one of LOCAL_CI_MAX_RUNS (default 2). Every run assumes it has the machine
+#             to itself, and they share its CPUs: five at once (ci-workflows#91) finished no
+#             sooner than in turn, starved timing-sensitive tests into false failures and
+#             stalled the desktop. A run waits for a slot once its config is read and checked,
+#             and holds it through the images, modules, checks and review.
+#
+# Both live under $HOME, so the limit is per user of the host, which on a workstation is the host.
+max_runs="${LOCAL_CI_MAX_RUNS:-2}"
+must_match "LOCAL_CI_MAX_RUNS" "$max_runs" '^[1-9][0-9]{0,2}$'
+locks="${LOCAL_CI_LOCKS_DIR:-$HOME/.cache/local-ci/locks}"
+command -v perl >/dev/null || die "perl is not installed (it takes local-ci's locks)"
+mkdir -p "$locks"
+try_lock() { # <fd>: 0 when the open file on <fd> is now locked by this shell
+  perl -MFcntl=:flock -e 'open(my $h, ">&=", $ARGV[0]) or exit 2; flock($h, LOCK_EX | LOCK_NB) or exit 1' "$1"
+}
+
+# Between this run creating its lock file and locking it, the file is free and labels nothing,
+# so another run's sweep (below) can lock it for a moment and remove it. So this waits for the
+# lock (a sweep holds one only while it removes what it found), then checks that the file it
+# locked is still the one at the path, and starts again on a new file if a sweep removed it.
+own_lock() {
+  perl -MFcntl=:flock -e '
+    open(my $h, ">&=", $ARGV[0]) or exit 2;
+    $SIG{ALRM} = sub { exit 1 };
+    alarm 30;
+    flock($h, LOCK_EX) or exit 1;
+    my @held = stat($h);
+    my @path = stat($ARGV[1]);
+    exit((@path && $held[0] == $path[0] && $held[1] == $path[1]) ? 0 : 3);' 8 "$locks/run-$ns"
+}
+lock_rc=1
+for _ in 1 2 3 4 5; do
+  exec 8>>"$locks/run-$ns"
+  lock_rc=0
+  own_lock || lock_rc=$?
+  [ "$lock_rc" -eq 3 ] || break
+  exec 8>&-
+done
+[ "$lock_rc" -eq 0 ] || die "could not lock $locks/run-$ns"
+
+# --- sweep: what runs that died uncleanly left behind -----------------------------------------
+# cleanup removes a run's containers, networks and volumes on its EXIT trap, which a SIGKILL, a
+# crash, a closed terminal or a Docker restart skips. Seen: a fetch proxy container orphaned for
+# 14 hours, pnpm volumes long after their run. So every run first removes what is labelled for a
+# run that is over. Over means its run-<ns> lock can be taken. A run from before these locks
+# has no lock file; it is over when the pid its ns ends in is gone (`ps -p`, which sees every
+# user's processes; `kill -0` cannot signal another user's and would call it gone). A reused
+# pid can only make a dead run look alive, which keeps its leftovers a while longer, never the
+# reverse.
+sweep_run() { # <ns>: remove everything labelled for it
+  docker ps -aq --filter "label=local-ci.run=$1" | xargs docker rm -f -v >/dev/null 2>&1 || true
+  docker network ls -q --filter "label=local-ci.run=$1" | xargs docker network rm >/dev/null 2>&1 || true
+  docker volume ls -q --filter "label=local-ci.run=$1" | xargs docker volume rm >/dev/null 2>&1 || true
+}
+while IFS= read -r other; do
+  # Labels are anyone's to set; only one of ours, a ns this script writes, is considered.
+  [[ "$other" =~ ^local-ci-[A-Za-z0-9_.-]+-([0-9]+)$ ]] || continue
+  [ "$other" != "$ns" ] || continue
+  f="$locks/run-$other"
+  if [ -e "$f" ]; then
+    exec 7>>"$f"
+    if try_lock 7; then
+      sweep_run "$other"
+      rm -f "$f"
+      echo "local-ci: removed what run $other left behind" >&2
+    fi
+    exec 7>&-
+  elif ! ps -p "${BASH_REMATCH[1]}" >/dev/null 2>&1; then
+    sweep_run "$other"
+    echo "local-ci: removed what run $other left behind" >&2
+  fi
+done < <({
+  docker ps -a --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
+  docker network ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
+  docker volume ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
+} 2>/dev/null | sort -u)
+# And the lock files of runs that ended before labelling anything (killed while waiting for a
+# slot): nothing above names them. Only a free one, so a run between taking its lock and
+# labelling its first resource keeps its file.
+for f in "$locks"/run-*; do
+  [ -e "$f" ] && [ "$f" != "$locks/run-$ns" ] || continue
+  exec 7>>"$f"
+  if try_lock 7; then rm -f "$f"; fi
+  exec 7>&-
+done
+
+# --- a slot ----------------------------------------------------------------------------------
+take_slot() { # <file>: 0 when this shell now holds its lock on fd 9
+  exec 9>>"$1"
+  if try_lock 9; then return 0; fi
+  exec 9>&-
+  return 1
+}
+holders_said=""
+while :; do
+  slot=""
+  holders=""
+  for i in $(seq 1 "$max_runs"); do
+    if take_slot "$locks/slot-$i"; then
+      slot="$i"
+      break
+    fi
+    h="$(head -1 "$locks/slot-$i" 2>/dev/null)" || h=""
+    holders="${holders:+$holders, }${h:-a run starting}"
+  done
+  [ -z "$slot" ] || break
+  # Said again only when who holds them changes, so a long wait is not a screenful.
+  if [ "$holders" != "$holders_said" ]; then
+    [ -n "$holders_said" ] || state waiting
+    echo "local-ci: waiting for a run slot; all $max_runs are taken ($holders). LOCAL_CI_MAX_RUNS sets how many" >&2
+    holders_said="$holders"
+  fi
+  sleep 2
+done
+# Who holds it, for runs waiting on it. Read only while its lock is held, so the line left by a
+# run that has exited is never shown.
+printf '%s %s (pid %s)\n' "$repo_name" "${sha:0:12}" "$$" > "$locks/slot-$slot"
+[ -z "$holders_said" ] || echo "local-ci: got run slot $slot" >&2
+
 state preparing
 
 # checks.exit and seconds.checks are the whole of the checks; checks.jobs has each ci.yml job
@@ -816,7 +955,7 @@ fetch_packages() { # <pnpm: 0|1> <npm: 0|1>; adds to job_flags
     tail -20 "$out/modules.log" >&2
     die "could not fetch ${sha:0:12}'s npm packages (log: $out/modules.log)"
   fi
-  docker rm -f "$fnet-proxy" >/dev/null 2>&1 || true
+  docker rm -f -v "$fnet-proxy" >/dev/null 2>&1 || true
   docker network rm "$fnet" >/dev/null 2>&1 || true
 
   docker volume create --label "local-ci.run=$ns" "$copy" >/dev/null
@@ -1003,7 +1142,8 @@ prepare_job() {
 # so jobs run side by side; a `die` here ends this job, not the run.
 execute_job() {
   local net="$ns-job-$job" name image ready ok after checks_image no_proxy=localhost,127.0.0.1
-  local names=() images=() aliases=() job_flags=() i f job_exit
+  local names=() images=() tmpfss=() vols=() aliases=() job_flags=() i f job_exit tmpfs tmpfs_flags
+  local probe shipped
   local log="$work/$job.checks.log" proxy_log="$work/$job.proxy.log"
   after="$(input after)"
   checks_image="$(cat "$work/image-$job")"
@@ -1024,6 +1164,33 @@ execute_job() {
     must_match "service image" "$image" '^[A-Za-z0-9][A-Za-z0-9._/:@-]*$'
     names+=("$name")
     images+=("$image")
+    # A path the image declares a VOLUME at, and ships nothing in, gets a tmpfs: a test
+    # database is throwaway, is faster in memory, and would otherwise be an anonymous volume on
+    # disk for every run. One the image does ship files in keeps its anonymous volume, which
+    # starts with those files where a tmpfs would start empty (`rm -v`, and the sweep, remove
+    # it). What is there is read from a container created and never started, so the image
+    # needs no shell.
+    docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null \
+      || die "could not pull $image for service $name of job $job"
+    vols=()
+    while IFS= read -r f; do
+      [[ "$f" =~ ^/[A-Za-z0-9._/-]*$ ]] || die "service $name's image $image declares a VOLUME at '$f', which is not a plain path"
+      vols+=("$f")
+    done < <(docker image inspect -f '{{json .Config.Volumes}}' "$image" | jq -r '(. // {}) | keys[]')
+    tmpfs=""
+    if [ ${#vols[@]} -gt 0 ]; then
+      probe="$(docker create --label "local-ci.run=$ns" --label "local-ci.job=$job" "$image")" \
+        || die "could not create a container of $image for service $name of job $job"
+      for f in "${vols[@]}"; do
+        # Only a directory read as empty (it lists as `./` alone) gets a tmpfs. Anything else,
+        # including a probe that failed, keeps the volume: a tmpfs over files the image ships
+        # breaks the service, where a volume merely costs disk until it is removed.
+        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar -tf - 2>/dev/null)" || shipped="(could not read)"
+        if [ "$shipped" = "./" ]; then tmpfs="${tmpfs:+$tmpfs }$f"; fi
+      done
+      docker rm -f -v "$probe" >/dev/null 2>&1 || true
+    fi
+    tmpfss+=("$tmpfs")
     aliases+=(--network-alias "$name")
     no_proxy="$no_proxy,$name"
   done < <(jq -r '.services // {} | to_entries[] | "\(.key)\t\(.value.image)"' <<<"$jcfg")
@@ -1037,8 +1204,11 @@ execute_job() {
   for i in ${names[@]+"${!names[@]}"}; do
     name="${names[$i]}"
     env_flags_from "$(jq -c --arg n "$name" '.services[$n].env' <<<"$jcfg")"
+    tmpfs_flags=()
+    for f in ${tmpfss[$i]}; do tmpfs_flags+=(--tmpfs "$f"); done
     docker run -d --label "local-ci.run=$ns" --label "local-ci.job=$job" --name "$net-$name" \
-      --network "container:$net--pod" ${env_flags[@]+"${env_flags[@]}"} "${images[$i]}" >/dev/null
+      --network "container:$net--pod" ${tmpfs_flags[@]+"${tmpfs_flags[@]}"} \
+      ${env_flags[@]+"${env_flags[@]}"} "${images[$i]}" >/dev/null
     # Runs in the service's own container, which has no credential and no route out.
     ready="$(jq -r --arg n "$name" '.services[$n].ready // ""' <<<"$jcfg")"
     if [ -n "$ready" ]; then
@@ -1067,7 +1237,7 @@ execute_job() {
   fi
   docker logs "$net-proxy" > "$proxy_log" 2>&1 || true
   docker ps -aq --filter "label=local-ci.run=$ns" --filter "label=local-ci.job=$job" \
-    | xargs docker rm -f >/dev/null 2>&1 || true
+    | xargs docker rm -f -v >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
   # This job's own copy of the package caches only: another job may still be using its own.
   docker volume rm "$ns-pnpm-$job" >/dev/null 2>&1 || true
