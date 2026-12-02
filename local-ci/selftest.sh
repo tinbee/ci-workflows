@@ -60,6 +60,8 @@ cp "$ROOT/.github/workflows/go-ci.yml" "$ROOT/.github/workflows/node-pnpm-ci.yml
 #                   sweep's view of the host); filtered by local-ci.run=<ns>: one id, c:<ns>,
 #                   n:<ns> or v:<ns>
 #   rm, network rm, volume rm  append what they were given to removed.log
+#   info --format   FAKE_NCPU (8) and FAKE_CPUSET (true)
+#   run, build      their arguments, one call a line, go to calls.log
 cat >"$WORK/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -73,7 +75,9 @@ labelled() { # <prefix> <args...>: the id of what a local-ci.run=<ns> filter sel
     case "$a" in label=local-ci.run=*) echo "$p:${a#label=local-ci.run=}" ;; esac
   done
 }
+case "$sub" in run | build) printf '%s %s\n' "$sub" "$*" >>"$FAKE_STATE/calls.log" ;; esac
 case "$sub" in
+  info) case "$*" in *NCPU*) echo "${FAKE_NCPU-8} ${FAKE_CPUSET-true}" ;; esac ;;
   ps) labelled c "$@" ;;
   create) echo probe ;;
   cp)
@@ -169,7 +173,8 @@ export PATH="$WORK/bin:$PATH"
 # Only what each test sets: a LOCAL_CI_NO_REUSE or LOCAL_CI_PARALLEL the caller exported would
 # change what is being tested.
 unset LOCAL_CI_NO_REUSE LOCAL_CI_PARALLEL LOCAL_CI_MODEL LOCAL_CI_EFFORT LOCAL_CI_GOMODCACHE \
-  LOCAL_CI_RULES_REF LOCAL_CI_RULES_REPO FAKE_IMAGE_SALT FAKE_REVIEW_BLOCKING LOCAL_CI_MAX_RUNS
+  LOCAL_CI_RULES_REF LOCAL_CI_RULES_REPO FAKE_IMAGE_SALT FAKE_REVIEW_BLOCKING LOCAL_CI_MAX_RUNS \
+  LOCAL_CI_CPUS FAKE_NCPU FAKE_CPUSET
 # Its own locks, never the host's: a real run on this machine must not wait on these, nor
 # these on it.
 export LOCAL_CI_CLAUDE_TOKEN=fake LOCAL_CI_SHARED="$SHARED" LOCAL_CI_LOCKS_DIR="$WORK/locks"
@@ -638,6 +643,63 @@ for bad in 0 abc -1 1000; do
   lci LOCAL_CI_MAX_RUNS="$bad" -- --base main "$SHA"
   if [ "$RC" -eq 3 ] && grep -qF "LOCAL_CI_MAX_RUNS '$bad'" "$LOG"; then ok; else fail "LOCAL_CI_MAX_RUNS=$bad: exit $RC"; fi
 done
+
+# --- CPUs: every container and image build of a run is pinned to its slot's set --------------
+# pinned <name> <set>: the last run's calls, every one of them, carry <set>; and the run did
+# make each kind of call, so an empty log cannot pass.
+pinned() {
+  local unpinned
+  unpinned="$(grep -v -e "^run --cpuset-cpus $2 " -e "^build --resource cpuset-cpus=$2 " "$FAKE_STATE/calls.log" | head -1)" || true
+  is "$1: every run and build is on CPUs $2" "$unpinned" ""
+  local kind
+  for kind in '^build .*local-ci-review ' '^build .*local-ci-proxy ' '^build .*node.Dockerfile' \
+    '^run .*-proxy .*local-ci-proxy$' '--entrypoint chown' 'node-fetch.sh' '--entrypoint sh' \
+    '--entrypoint tail' '--name [^ ]*-plain-db ' ' -e SHA=[^ ]* .* sha256:[^ ]*$' ' local-ci-review$'; do
+    if grep -q -e "$kind" "$FAKE_STATE/calls.log"; then ok; else fail "$1: no call matching $kind"; fi
+  done
+}
+cpu_run() { # <name> <env>...: a run in which every job runs, its calls alone in calls.log
+  local name="$1"
+  shift
+  change "cpus: $name" frontend/cpus.txt
+  : >"$FAKE_STATE/calls.log"
+  run_on "$SHA" LOCAL_CI_NO_REUSE=1 "$@"
+  expect_rc "cpus: $name" 0
+}
+cpu_run "default"
+pinned "half of 8 by default, slot 1" 0,1,2,3
+hold "$LOCKS/slot-1"
+cpu_run "slot 2"
+pinned "the next half in slot 2" 4,5,6,7
+cpu_run "wraps" LOCAL_CI_CPUS=6
+pinned "a set past the last CPU wraps" 6,7,0,1,2,3
+release
+cpu_run "set" LOCAL_CI_CPUS=3
+pinned "LOCAL_CI_CPUS" 0,1,2
+cpu_run "floor" FAKE_NCPU=18 LOCAL_CI_MAX_RUNS=4
+pinned "the share is rounded down" 0,1,2,3
+cpu_run "one each" LOCAL_CI_MAX_RUNS=9 LOCAL_CI_CPUS=1
+pinned "more runs than CPUs, with LOCAL_CI_CPUS" 0
+# refused <message> <env>...: exit 3 saying <message>, with nothing run or built.
+refused() {
+  local msg="$1"
+  shift
+  : >"$FAKE_STATE/calls.log"
+  lci "$@" -- --base main "$SHA"
+  if [ "$RC" -eq 3 ] && grep -qF "$msg" "$LOG"; then ok; else fail "$*: exit $RC, wanted 3 and '$msg'"; fi
+  is "$*: nothing ran or was built" "$(cat "$FAKE_STATE/calls.log")" ""
+}
+for bad in 0 abc -1 1.5; do refused "LOCAL_CI_CPUS '$bad'" LOCAL_CI_CPUS="$bad"; done
+refused "LOCAL_CI_CPUS=9 is more than Docker's 8 CPUs" LOCAL_CI_CPUS=9
+refused "leaves a run none of Docker's 8 CPUs" LOCAL_CI_MAX_RUNS=9
+refused "cannot pin containers to CPUs" FAKE_CPUSET=false
+refused "Docker's CPU count '0'" FAKE_NCPU=0
+# The calls the fake consumer never reaches (the Go image) and any added later: every
+# `docker run` and `docker build` in run.sh names the run's set. `docker create` is left out:
+# its container is never started.
+unbounded="$(sed -e :a -e '/\\$/N; s/\\\n//; ta' "$SHARED/local-ci/run.sh" | grep -v '^[[:space:]]*#' |
+  grep -E 'docker (run|build) ' | grep -v -E 'docker run "\$\{run_cpus\[@\]\}"|docker build "\$\{build_cpus\[@\]\}"' || true)"
+is "no docker run or build in run.sh without the run's CPUs" "$unbounded" ""
 
 # --- the sweep: only what a run that is over left behind ----------------------------------------
 # 4194305 is above every pid_max (Linux's ceiling is 2^22, macOS's 99999): never a live pid.
