@@ -560,8 +560,8 @@ case "$seedline" in
   *"--tmpfs /scratch:uid=1000,gid=1001,mode=3750 "*) ok ;;
   *) fail "an empty VOLUME of a seeded image got no tmpfs with its owner and mode: $seedline" ;;
 esac
-case "$seedline" in *"--tmpfs /seed "*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
-case "$seedline" in *"--tmpfs /unreadable "*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
+case "$seedline" in *"--tmpfs /seed"[:\ ]*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
+case "$seedline" in *"--tmpfs /unreadable"[:\ ]*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
 # tmpfs_options reads both tars' listings, whichever one this host has. <listing>|<expected>,
 # empty where it must refuse (the VOLUME then keeps its volume).
 eval "$(sed -n '/^tmpfs_options() {$/,/^}$/p' "$SHARED/local-ci/run.sh")"
