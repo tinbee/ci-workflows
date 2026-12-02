@@ -37,8 +37,24 @@ finish no sooner than in turn, and a starved run fails timing-sensitive tests th
 image, module or container, and holds it to its exit, review included. A slot is an `flock` on
 `<LOCAL_CI_LOCKS_DIR>/slot-<n>` (default `~/.cache/local-ci/locks`) that the kernel releases when
 the run's process and its children end, however they end, so a killed run never leaves a slot
-taken. Raise the limit on a bigger machine; `LOCAL_CI_PARALLEL=0` is the other knob, and
-serialises the jobs within one run.
+taken. Raise the limit on a bigger machine. The other knobs are per run: `LOCAL_CI_CPUS` (its
+CPUs, below) and `LOCAL_CI_PARALLEL=0` (its jobs one at a time).
+
+**A run keeps to its share of the CPUs.** Every container it runs and every image it builds is
+pinned (`--cpuset-cpus`) to one set of `LOCAL_CI_CPUS` CPUs: by default Docker's CPU count ÷
+`LOCAL_CI_MAX_RUNS`, rounded down. Jobs in parallel share the set, so one that finishes leaves
+its CPUs to the rest. Slot 1 takes the first CPUs and each later slot the next, so runs overlap
+only when their sets add up to more than Docker has. At the default, the runs allowed at once
+still use all of Docker's CPUs between them; to leave some free for the rest of the machine,
+set it lower (on 8 CPUs with 2 runs, `LOCAL_CI_CPUS=3` leaves 2). A run alone gets only its
+own share too. Give runs on one host the same settings: each computes its set from its own.
+
+Go, `nproc` and Node's `availableParallelism()` (so Jest's and Vitest's default workers) see
+the set's size; Node's `os.cpus()` still lists every CPU, and workers sized from it share the
+set. Outside the bound: what the host itself runs (module fetches) and image pulls. It needs a
+Docker that can pin containers to CPUs, and buildx 0.35 with BuildKit 0.31 or later for the
+builds. A `LOCAL_CI_CPUS` above Docker's count, or more runs than CPUs without it, stops the
+run.
 
 **A run leaves nothing behind**, however it ends:
 
@@ -260,6 +276,8 @@ script under `scripts/`) is reused after that file changes, and the pass it repo
 of the old file. List the job's own directories and every root file its tool reads; when in
 doubt, list it, since an extra entry costs only a run that could have been reused. GitHub CI
 runs every job on the push regardless and stays the merge gate.
+
+CPU settings are not fingerprinted: a pass earned on more CPUs is reused on fewer.
 
 **To run everything**: `LOCAL_CI_NO_REUSE=1 scripts/local-ci.sh` (or `make local-ci` with it set)
 runs every job, and still records the fingerprints, so later commits can reuse that run.

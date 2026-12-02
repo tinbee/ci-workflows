@@ -36,6 +36,8 @@
 #      LOCAL_CI_GOMODCACHE (~/.cache/local-ci/gomod): where the host pre-fetches modules.
 #      LOCAL_CI_NO_REUSE=1: run every job, even one whose .local-ci.yml `inputs` match a pass.
 #      LOCAL_CI_MAX_RUNS (2): how many runs this host does at once; the rest wait for a slot.
+#      LOCAL_CI_CPUS (Docker's CPUs / LOCAL_CI_MAX_RUNS): the CPUs one run's containers and
+#        image builds share.
 #      LOCAL_CI_LOCKS_DIR (~/.cache/local-ci/locks): the runs' and the slots' lock files.
 set -Eeuo pipefail
 # Any unplanned failure is "could not run". Without this, `set -e` exits with the failing
@@ -609,15 +611,29 @@ trap 'exit 130' INT
 #   run-<ns>  fd 8, taken first, before this run creates anything labelled local-ci.run=<ns>.
 #             Free means that run is over, which is how the sweep below finds what dead runs
 #             left behind.
-#   slot-<n>  fd 9, one of LOCAL_CI_MAX_RUNS (default 2). Every run assumes it has the machine
-#             to itself, and they share its CPUs: five at once (ci-workflows#91) finished no
-#             sooner than in turn, starved timing-sensitive tests into false failures and
+#   slot-<n>  fd 9, one of LOCAL_CI_MAX_RUNS (default 2). Runs share the host's CPUs: five at
+#             once (ci-workflows#91) finished no sooner than in turn, starved timing-sensitive tests into false failures and
 #             stalled the desktop. A run waits for a slot once its config is read and checked,
 #             and holds it through the images, modules, checks and review.
 #
 # Both live under $HOME, so the limit is per user of the host, which on a workstation is the host.
 max_runs="${LOCAL_CI_MAX_RUNS:-2}"
 must_match "LOCAL_CI_MAX_RUNS" "$max_runs" '^[1-9][0-9]{0,2}$'
+# CPUs: a run's containers and image builds are all pinned to one set of this many, so
+# together they use no more. A per-container quota (`--cpus`) would bound each alone, and a
+# run has several.
+cpu_info="$(docker info --format '{{.NCPU}} {{.CPUSet}}')" || die "could not ask Docker for its CPUs"
+read -r ncpu has_cpuset <<<"$cpu_info"
+must_match "Docker's CPU count" "$ncpu" '^[1-9][0-9]{0,3}$'
+[ "$has_cpuset" = true ] || die "this Docker cannot pin containers to CPUs"
+if [ -n "${LOCAL_CI_CPUS:-}" ]; then
+  must_match "LOCAL_CI_CPUS" "$LOCAL_CI_CPUS" '^[1-9][0-9]{0,3}$'
+  cpus="$LOCAL_CI_CPUS"
+  [ "$cpus" -le "$ncpu" ] || die "LOCAL_CI_CPUS=$cpus is more than Docker's $ncpu CPUs"
+else
+  cpus=$((ncpu / max_runs))
+  [ "$cpus" -gt 0 ] || die "LOCAL_CI_MAX_RUNS=$max_runs leaves a run none of Docker's $ncpu CPUs; lower it or set LOCAL_CI_CPUS"
+fi
 locks="${LOCAL_CI_LOCKS_DIR:-$HOME/.cache/local-ci/locks}"
 command -v perl >/dev/null || die "perl is not installed (it takes local-ci's locks)"
 mkdir -p "$locks"
@@ -727,6 +743,13 @@ done
 # run that has exited is never shown.
 printf '%s %s (pid %s)\n' "$repo_name" "${sha:0:12}" "$$" > "$locks/slot-$slot"
 [ -z "$holders_said" ] || echo "local-ci: got run slot $slot" >&2
+# Each slot starts where the one before it ends, so runs overlap only when their sets add up
+# to more than Docker has.
+cpuset=""
+for ((i = 0; i < cpus; i++)); do cpuset="${cpuset:+$cpuset,}$((((slot - 1) * cpus + i) % ncpu))"; done
+run_cpus=(--cpuset-cpus "$cpuset")
+build_cpus=(--resource "cpuset-cpus=$cpuset")
+echo "local-ci: run slot $slot uses $cpus of Docker's $ncpu CPUs ($cpuset)" >&2
 
 state preparing
 
@@ -781,13 +804,13 @@ git show "$sha:.github/workflows/claude-review.yml" 2>/dev/null \
   || : > "$work/review/project_context.txt"
 
 state images
-docker build -q -t local-ci-review -f "$shared/review/local/review.Dockerfile" "$shared/review" >/dev/null \
+docker build "${build_cpus[@]}" -q -t local-ci-review -f "$shared/review/local/review.Dockerfile" "$shared/review" >/dev/null \
   || die "could not build the review image"
-docker build -q -t local-ci-proxy -f "$shared/review/local/proxy.Dockerfile" "$shared/review" >/dev/null \
+docker build "${build_cpus[@]}" -q -t local-ci-proxy -f "$shared/review/local/proxy.Dockerfile" "$shared/review" >/dev/null \
   || die "could not build the proxy image"
 
 start_proxy() { # <network> <name> <allow file> [<job>]: the only way out of an --internal network
-  docker run -d --label "local-ci.run=$ns" --label "local-ci.job=${4:-}" --name "$2" --network "$1" \
+  docker run "${run_cpus[@]}" -d --label "local-ci.run=$ns" --label "local-ci.job=${4:-}" --name "$2" --network "$1" \
     --network-alias proxy -v "$3:/etc/tinyproxy/allow:ro" local-ci-proxy >/dev/null
   docker network connect bridge "$2"
   local _
@@ -907,7 +930,7 @@ build_go_image() {
   state images
   checks_image="local-ci-checks:go$go_version-buf$(input buf)-sqlc$(input sqlc_version)-golangci$(input golangci_version)-vuln$(input govulncheck)"
   echo "local-ci: building the checks image for '$job' (Go $go_version)" >&2
-  docker build -q --build-arg GO_VERSION="$go_version" --build-arg BUF="$(input buf)" \
+  docker build "${build_cpus[@]}" -q --build-arg GO_VERSION="$go_version" --build-arg BUF="$(input buf)" \
     --build-arg SQLC_VERSION="$(input sqlc_version)" --build-arg GOLANGCI_VERSION="$(input golangci_version)" \
     --build-arg GOVULNCHECK="$(input govulncheck)" -t "$checks_image" \
     -f "$shared/local-ci/checks.Dockerfile" "$shared/local-ci" >/dev/null \
@@ -920,7 +943,7 @@ build_node_image() {
   state images
   checks_image="local-ci-node:node$node_version-pnpm${pnpm_version:-none}-go${go_version:-none}"
   echo "local-ci: building the checks image for '$job' (Node $node_version${pnpm_version:+, pnpm $pnpm_version}${go_version:+, Go $go_version})" >&2
-  docker build -q --build-arg NODE_VERSION="$node_version" --build-arg PNPM_VERSION="$pnpm_version" \
+  docker build "${build_cpus[@]}" -q --build-arg NODE_VERSION="$node_version" --build-arg PNPM_VERSION="$pnpm_version" \
     --build-arg GO_VERSION="$go_version" -t "$checks_image" -f "$shared/local-ci/node.Dockerfile" "$shared/local-ci" >/dev/null \
     || die "could not build the checks image for Node $node_version${pnpm_version:+, pnpm $pnpm_version}${go_version:+, Go $go_version}"
 }
@@ -938,7 +961,7 @@ fetch_packages() { # <pnpm: 0|1> <npm: 0|1>; adds to job_flags
   echo "::: job $job: npm packages" >> "$out/modules.log"
   must_match "repository name" "$repo_name" '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
   docker volume create --label "local-ci.pnpm=$repo_name" "$store" >/dev/null
-  docker run --rm --label "local-ci.run=$ns" --user 0 -v "$store:/pnpm" --entrypoint chown "$checks_image" node:node /pnpm
+  docker run "${run_cpus[@]}" --rm --label "local-ci.run=$ns" --user 0 -v "$store:/pnpm" --entrypoint chown "$checks_image" node:node /pnpm
   manifests="$work/manifests-$job"
   # One path a line, unquoted: tar -T reads lines, and quotePath would escape non-ASCII names.
   git -c core.quotePath=false ls-tree -r --name-only "$sha" \
@@ -947,7 +970,7 @@ fetch_packages() { # <pnpm: 0|1> <npm: 0|1>; adds to job_flags
   [ "$1" = 0 ] || grep -qx 'pnpm-lock.yaml' "$manifests" || die "${sha:0:12} has no pnpm-lock.yaml, which a frozen install needs"
   docker network create --internal --label "local-ci.run=$ns" "$fnet" >/dev/null
   start_proxy "$fnet" "$fnet-proxy" "$shared/local-ci/npm-allow.txt" "$job"
-  if ! tar -C "$work/tree" -T "$manifests" -cf - | docker run --rm -i --label "local-ci.run=$ns" \
+  if ! tar -C "$work/tree" -T "$manifests" -cf - | docker run "${run_cpus[@]}" --rm -i --label "local-ci.run=$ns" \
     --label "local-ci.job=$job" --network "$fnet" -e HTTPS_PROXY=http://proxy:8888 -e HTTP_PROXY=http://proxy:8888 \
     -e FETCH_PNPM="$1" -e FETCH_NPM="$2" \
     -v "$store:/pnpm" --entrypoint /opt/local-ci/node-fetch.sh "$checks_image" >> "$out/modules.log" 2>&1; then
@@ -959,7 +982,7 @@ fetch_packages() { # <pnpm: 0|1> <npm: 0|1>; adds to job_flags
   docker network rm "$fnet" >/dev/null 2>&1 || true
 
   docker volume create --label "local-ci.run=$ns" "$copy" >/dev/null
-  docker run --rm --label "local-ci.run=$ns" --user 0 -v "$store:/s:ro" -v "$copy:/r" --entrypoint sh "$checks_image" \
+  docker run "${run_cpus[@]}" --rm --label "local-ci.run=$ns" --user 0 -v "$store:/s:ro" -v "$copy:/r" --entrypoint sh "$checks_image" \
     -c 'cp -a /s/. /r/ && chown node:node /r' || die "could not copy the package caches for this run"
   # ipv4first: with no IPv6 interface, as on these networks, getaddrinfo leaves ::1 out of
   # `localhost`, while Node would still listen on ::1 for it, so a test that serves on
@@ -1226,14 +1249,14 @@ execute_job() {
   # services on localhost: a test that insists on a database on this machine (Foliot's devseed)
   # finds one at 127.0.0.1. A holder container owns the namespace and carries each service's
   # name as an alias, so `postgres:5432` reaches it too. Two services cannot share a port.
-  docker run -d --label "local-ci.run=$ns" --label "local-ci.job=$job" --name "$net--pod" \
+  docker run "${run_cpus[@]}" -d --label "local-ci.run=$ns" --label "local-ci.job=$job" --name "$net--pod" \
     --network "$net" ${aliases[@]+"${aliases[@]}"} --entrypoint tail local-ci-proxy -f /dev/null >/dev/null
   for i in ${names[@]+"${!names[@]}"}; do
     name="${names[$i]}"
     env_flags_from "$(jq -c --arg n "$name" '.services[$n].env' <<<"$jcfg")"
     tmpfs_flags=()
     for f in ${tmpfss[$i]}; do tmpfs_flags+=(--tmpfs "$f"); done
-    docker run -d --label "local-ci.run=$ns" --label "local-ci.job=$job" --name "$net-$name" \
+    docker run "${run_cpus[@]}" -d --label "local-ci.run=$ns" --label "local-ci.job=$job" --name "$net-$name" \
       --network "container:$net--pod" ${tmpfs_flags[@]+"${tmpfs_flags[@]}"} \
       ${env_flags[@]+"${env_flags[@]}"} "${images[$i]}" >/dev/null
     # Runs in the service's own container, which has no credential and no route out.
@@ -1253,7 +1276,7 @@ execute_job() {
   # No build cache kept between runs: the commit's code can write to it, and Go trusts a cache
   # entry by its key, so one commit could plant a result a later commit's build would use.
   # In an `if`, so a failing check is a result here rather than an ERR.
-  if tar -C "$work/checks-$job" -cf - . | docker run --rm -i --label "local-ci.run=$ns" \
+  if tar -C "$work/checks-$job" -cf - . | docker run "${run_cpus[@]}" --rm -i --label "local-ci.run=$ns" \
     --label "local-ci.job=$job" --network "container:$net--pod" \
     -e SHA="$sha" -e HTTPS_PROXY=http://proxy:8888 -e HTTP_PROXY=http://proxy:8888 -e NO_PROXY="$no_proxy" \
     ${job_flags[@]+"${job_flags[@]}"} ${env_flags[@]+"${env_flags[@]}"} \
@@ -1397,7 +1420,7 @@ docker network create --internal --label "local-ci.run=$ns" "$ns-review" >/dev/n
 start_proxy "$ns-review" "$ns-review-proxy" "$shared/review/local/proxy-allow.txt"
 
 # NONESSENTIAL_TRAFFIC off: telemetry and update checks would only be refused at the proxy.
-if tar -C "$work/review" -cf - . | CLAUDE_CODE_OAUTH_TOKEN="$LOCAL_CI_CLAUDE_TOKEN" docker run --rm -i \
+if tar -C "$work/review" -cf - . | CLAUDE_CODE_OAUTH_TOKEN="$LOCAL_CI_CLAUDE_TOKEN" docker run "${run_cpus[@]}" --rm -i \
   --label "local-ci.run=$ns" --network "$ns-review" \
   -e HTTPS_PROXY=http://proxy:8888 -e HTTP_PROXY=http://proxy:8888 \
   -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
