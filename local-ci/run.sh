@@ -579,6 +579,13 @@ state() { # <phase> [<exit code>]
     > "$out/state.json.tmp" && mv "$out/state.json.tmp" "$out/state.json"
 }
 
+# The tags local-ci-run:<ns>.<n> keep a run's checks images (prepare_job) until it is over.
+remove_run_images() { # <ns>
+  docker image ls local-ci-run --format '{{.Tag}}' |
+    awk -v p="$1." 'index($0, p) == 1 && substr($0, length(p) + 1) ~ /^[0-9]+$/ { print "local-ci-run:" $0 }' |
+    xargs docker image rm >/dev/null 2>&1 || true
+}
+
 cleanup() {
   local rc=$?
   job=""
@@ -589,6 +596,7 @@ cleanup() {
   docker ps -aq --filter "label=local-ci.run=$ns" | xargs docker rm -f -v >/dev/null 2>&1 || true
   docker network ls -q --filter "label=local-ci.run=$ns" | xargs docker network rm >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=local-ci.run=$ns" | xargs docker volume rm >/dev/null 2>&1 || true
+  remove_run_images "$ns"
   rm -rf "$work"
   # Still holding its lock, so no sweep can be between taking it and removing this.
   [ -z "${locks:-}" ] || rm -f "$locks/run-$ns"
@@ -666,18 +674,19 @@ done
 [ "$lock_rc" -eq 0 ] || die "could not lock $locks/run-$ns"
 
 # --- sweep: what runs that died uncleanly left behind -----------------------------------------
-# cleanup removes a run's containers, networks and volumes on its EXIT trap, which a SIGKILL, a
+# cleanup removes a run's containers, networks, volumes and image tags on its EXIT trap, which a SIGKILL, a
 # crash, a closed terminal or a Docker restart skips. Seen: a fetch proxy container orphaned for
-# 14 hours, pnpm volumes long after their run. So every run first removes what is labelled for a
-# run that is over. Over means its run-<ns> lock can be taken. A run from before these locks
+# 14 hours, pnpm volumes long after their run. So every run first removes what is labelled (an
+# image: tagged) for a run that is over. Over means its run-<ns> lock can be taken. A run from before these locks
 # has no lock file; it is over when the pid its ns ends in is gone (`ps -p`, which sees every
 # user's processes; `kill -0` cannot signal another user's and would call it gone). A reused
 # pid can only make a dead run look alive, which keeps its leftovers a while longer, never the
 # reverse.
-sweep_run() { # <ns>: remove everything labelled for it
+sweep_run() { # <ns>: remove everything labelled or tagged for it
   docker ps -aq --filter "label=local-ci.run=$1" | xargs docker rm -f -v >/dev/null 2>&1 || true
   docker network ls -q --filter "label=local-ci.run=$1" | xargs docker network rm >/dev/null 2>&1 || true
   docker volume ls -q --filter "label=local-ci.run=$1" | xargs docker volume rm >/dev/null 2>&1 || true
+  remove_run_images "$1"
 }
 while IFS= read -r other; do
   # Labels are anyone's to set; only one of ours, a ns this script writes, is considered.
@@ -700,6 +709,7 @@ done < <({
   docker ps -a --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
   docker network ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
   docker volume ls --filter label=local-ci.run --format '{{.Label "local-ci.run"}}'
+  docker image ls local-ci-run --format '{{.Tag}}' | sed -n 's/\.[0-9][0-9]*$//p'
 } 2>/dev/null | sort -u)
 # And the lock files of runs that ended before labelling anything (killed while waiting for a
 # slot): nothing above names them. Only a free one, so a run between taking its lock and
@@ -932,7 +942,7 @@ build_go_image() {
   echo "local-ci: building the checks image for '$job' (Go $go_version)" >&2
   docker build "${build_cpus[@]}" -q --build-arg GO_VERSION="$go_version" --build-arg BUF="$(input buf)" \
     --build-arg SQLC_VERSION="$(input sqlc_version)" --build-arg GOLANGCI_VERSION="$(input golangci_version)" \
-    --build-arg GOVULNCHECK="$(input govulncheck)" -t "$checks_image" \
+    --build-arg GOVULNCHECK="$(input govulncheck)" -t "$checks_image" -t "$run_tag" \
     -f "$shared/local-ci/checks.Dockerfile" "$shared/local-ci" >/dev/null \
     || die "could not build the checks image for Go $go_version"
 }
@@ -944,7 +954,7 @@ build_node_image() {
   checks_image="local-ci-node:node$node_version-pnpm${pnpm_version:-none}-go${go_version:-none}"
   echo "local-ci: building the checks image for '$job' (Node $node_version${pnpm_version:+, pnpm $pnpm_version}${go_version:+, Go $go_version})" >&2
   docker build "${build_cpus[@]}" -q --build-arg NODE_VERSION="$node_version" --build-arg PNPM_VERSION="$pnpm_version" \
-    --build-arg GO_VERSION="$go_version" -t "$checks_image" -f "$shared/local-ci/node.Dockerfile" "$shared/local-ci" >/dev/null \
+    --build-arg GO_VERSION="$go_version" -t "$checks_image" -t "$run_tag" -f "$shared/local-ci/node.Dockerfile" "$shared/local-ci" >/dev/null \
     || die "could not build the checks image for Node $node_version${pnpm_version:+, pnpm $pnpm_version}${go_version:+, Go $go_version}"
 }
 
@@ -1114,17 +1124,21 @@ reusable_pass() { # <fingerprint>
 # A job with .local-ci.yml `inputs` is fingerprinted once its image is built, and when an
 # earlier pass of it had the same fingerprint it is not run: its modules and packages are not
 # fetched, and result.json records {exit: 0, seconds: 0, reused_from: <that sha>}.
+images_built=0
 prepare_job() {
-  local checks_image job_flags=() fp from="" tag
+  local checks_image job_flags=() fp from="" run_tag
+  # The build also tags the image for this run and job alone. The shared tag moves to whatever
+  # is built next (another run's, or a later job's), and an image nothing names is removed, id
+  # and all.
+  images_built=$((images_built + 1))
+  run_tag="local-ci-run:$ns.$images_built"
   case "$kind" in
     go) build_go_image ;;
     node | inline) build_node_image ;;
   esac
-  # By id from here on, so the checks run in the image the fingerprint names even if another
-  # run rebuilds the same tag in the meantime.
-  tag="$checks_image"
-  checks_image="$(docker image inspect -f '{{.Id}}' "$tag")" || checks_image=""
-  [ -n "$checks_image" ] || die "could not read the id of the image $tag"
+  # By id from here on, so the checks run in the image the fingerprint names.
+  checks_image="$(docker image inspect -f '{{.Id}}' "$run_tag")" || checks_image=""
+  [ -n "$checks_image" ] || die "could not read the id of the image $run_tag"
   if [ "$reuse_inputs" != null ]; then
     [ -n "$runner_id" ] || runner_id="$(runner_fingerprint)"
     fp="$(job_fingerprint)"

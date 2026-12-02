@@ -64,11 +64,15 @@ run.
   ship files in, or whose owner and mode cannot be read, keeps its anonymous volume, which
   starts with what the image has. Every container removal is `docker rm -v`, which takes those
   volumes with it.
+- A checks image is also tagged `local-ci-run:<ns>.<n>` for the run that built it, so a later
+  build of the same configuration cannot remove it before the run is over. The run removes the
+  tag when it ends.
 - Every run holds an `flock` on `<LOCAL_CI_LOCKS_DIR>/run-<ns>` for its whole life, and first
-  removes the containers, networks and volumes labelled `local-ci.run` for any run whose lock
-  it can take: a run killed, crashed or cut off by a Docker restart skipped its own cleanup.
-  A run from before these locks has no lock file, and counts as over when the pid its `ns`
-  ends in is gone. It says `removed what run <ns> left behind` for each.
+  removes the containers, networks and volumes labelled `local-ci.run`, and the `local-ci-run`
+  image tags, of any run whose lock it can take: a run killed, crashed or cut off by a Docker
+  restart skipped its own cleanup. A run from before these locks has no lock file, and counts as
+  over when the pid its `ns` ends in is gone. It says `removed what run <ns> left behind` for
+  each.
 
 Anonymous volumes left by runs before this can be listed with
 `docker volume ls -qf dangling=true`. The shared caches (the pnpm store volume, the Go module

@@ -60,6 +60,9 @@ cp "$ROOT/.github/workflows/go-ci.yml" "$ROOT/.github/workflows/node-pnpm-ci.yml
 #                   sweep's view of the host); filtered by local-ci.run=<ns>: one id, c:<ns>,
 #                   n:<ns> or v:<ns>
 #   rm, network rm, volume rm  append what they were given to removed.log
+#   build           a local-ci-run tag is kept in tags (`image ls` lists them, `image rm` drops
+#                   them), and inspects as the other tag of its build; inspected refs go to
+#                   inspected.log
 #   info --format   FAKE_NCPU (8) and FAKE_CPUSET (true)
 #   run, build      their arguments, one call a line, go to calls.log
 cat >"$WORK/bin/docker" <<'FAKE'
@@ -105,9 +108,37 @@ case "$sub" in
       ls) shift; labelled "${sub:0:1}" "$@" ;;
       rm) shift; echo "$sub rm $*" >>"$FAKE_STATE/removed.log" ;;
     esac ;;
+  build)
+    shared="" prev=""
+    for a in "$@"; do
+      if [ "$prev" = -t ]; then
+        case "$a" in
+          local-ci-run:*) echo "${a#local-ci-run:}" >>"$FAKE_STATE/tags"; echo "${a#local-ci-run:} $shared" >>"$FAKE_STATE/alias" ;;
+          *) shared="$a" ;;
+        esac
+      fi
+      prev="$a"
+    done ;;
   image)
+    case "$1" in
+      ls) cat "$FAKE_STATE/tags" 2>/dev/null || true; exit 0 ;;
+      rm)
+        shift
+        echo "image rm $*" >>"$FAKE_STATE/removed.log"
+        for a in "$@"; do
+          grep -vx -- "${a#local-ci-run:}" "$FAKE_STATE/tags" >"$FAKE_STATE/tags.new" || true
+          mv "$FAKE_STATE/tags.new" "$FAKE_STATE/tags"
+        done
+        exit 0 ;;
+    esac
     [ "$1" = inspect ] || exit 0
     ref="${!#}"
+    case "$*" in *.Id*) echo "$ref" >>"$FAKE_STATE/inspected.log" ;; esac
+    case "$ref" in
+      local-ci-run:*)
+        ref="$(awk -v t="${ref#local-ci-run:}" '$1 == t { r = $2 } END { print r }' "$FAKE_STATE/alias")"
+        [ -n "$ref" ] || exit 1 ;;
+    esac
     case "$*" in
       *Volumes*)
         case "$ref" in
@@ -701,6 +732,23 @@ unbounded="$(sed -e :a -e '/\\$/N; s/\\\n//; ta' "$SHARED/local-ci/run.sh" | gre
   grep -E 'docker (run|build) ' | grep -v -E 'docker run "\$\{run_cpus\[@\]\}"|docker build "\$\{build_cpus\[@\]\}"' || true)"
 is "no docker run or build in run.sh without the run's CPUs" "$unbounded" ""
 
+# --- images: a run keeps its own until it is over ----------------------------------------------
+# The shared tag moves with the next build, and Docker removes an image nothing names.
+change "images" frontend/images.txt
+: >"$FAKE_STATE/calls.log"
+: >"$FAKE_STATE/inspected.log"
+: >"$FAKE_STATE/removed.log"
+run_on "$SHA" LOCAL_CI_NO_REUSE=1
+expect_rc "images" 0
+builds="$(grep -c '^build .*node.Dockerfile' "$FAKE_STATE/calls.log" || true)"
+is "each job's build has a tag of its own" \
+  "$(grep -o -- '-t local-ci-run:local-ci-repo-[0-9]*\.[0-9]* ' "$FAKE_STATE/calls.log" | sort -u | wc -l | tr -d ' ')" "$builds"
+is "the checks image's id is read by the run's tag" "$(grep -c '^local-ci-run:' "$FAKE_STATE/inspected.log" || true)" "$builds"
+is "a finished run keeps no image tag" "$(cat "$FAKE_STATE/tags")" ""
+if grep -q '^image rm local-ci-run:local-ci-repo-[0-9]*\.1 ' "$FAKE_STATE/removed.log"; then ok; else
+  fail "the run did not remove its image tags"
+fi
+
 # --- the sweep: only what a run that is over left behind ----------------------------------------
 # 4194305 is above every pid_max (Linux's ceiling is 2^22, macOS's 99999): never a live pid.
 gone=4194305
@@ -711,6 +759,9 @@ hold "$LOCKS/run-local-ci-held-$gone"
 # A run killed before it labelled anything leaves a lock file and nothing else.
 : >"$LOCKS/run-local-ci-unlabelled-$gone"
 : >"$FAKE_STATE/removed.log"
+# Image tags, two of them all a dead run left; a repository name may hold a dot.
+printf '%s\n' "local-ci-img.only-$gone.1" "local-ci-img.only-$gone.12" "local-ci-held-$gone.1" \
+  "local-ci-alive-$$.1" >"$FAKE_STATE/tags"
 change "sweep" other.txt
 run_on "$SHA"
 release
@@ -727,6 +778,11 @@ for what in "rm -f -v c:%s" "network rm n:%s" "volume rm v:%s"; do
     if swept "$(printf "$what" "$kept")"; then fail "swept a live or foreign run: $(printf "$what" "$kept")"; else ok; fi
   done
 done
+if swept "image rm local-ci-run:local-ci-img.only-$gone.1 local-ci-run:local-ci-img.only-$gone.12"; then ok; else
+  fail "a dead run's image tags were not swept: $(grep '^image rm' "$FAKE_STATE/removed.log" | head -3)"
+fi
+is "live runs keep their image tags" "$(sort "$FAKE_STATE/tags" | tr '\n' ' ')" \
+  "$(printf '%s\n' "local-ci-alive-$$.1" "local-ci-held-$gone.1" | sort | tr '\n' ' ')"
 is "a free lock is swept once, though listed twice" "$(grep -c "^rm -f -v c:local-ci-free-$gone$" "$FAKE_STATE/removed.log")" 1
 if [ -e "$LOCKS/run-local-ci-free-$gone" ]; then fail "a swept run's lock file is still there"; else ok; fi
 if [ -e "$LOCKS/run-local-ci-held-$gone" ]; then ok; else fail "a live run's lock file was removed"; fi
