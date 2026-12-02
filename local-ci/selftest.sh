@@ -53,7 +53,9 @@ cp "$ROOT/.github/workflows/go-ci.yml" "$ROOT/.github/workflows/node-pnpm-ci.yml
 #   run -i, other   (the package fetch): reads its stdin
 #   run -d          also appends its arguments to detached.log (the services' --tmpfs flags)
 #   image inspect   of .Config.Volumes: postgres images declare /var/lib/postgresql/data, seeded
-#                   ones /seed (cp finds a file there) and /scratch (empty)
+#                   ones /seed (cp finds a file there) and /scratch (empty); the empty
+#                   directories are owned by 1000:1001, mode 700, but /scratch 3750 and
+#                   postgres's 1777
 #   ps/network ls/volume ls  with a .Label format: the run labels in FAKE_STATE/labels (the
 #                   sweep's view of the host); filtered by local-ci.run=<ns>: one id, c:<ns>,
 #                   n:<ns> or v:<ns>
@@ -78,11 +80,20 @@ case "$sub" in
     # What the image ships at a VOLUME: files under /seed, nothing anywhere else.
     d="$(mktemp -d)"
     # And /unreadable, where the copy fails: unknown, so it must not get a tmpfs either.
+    mode=700
     case "$1" in
       *:/seed/.) echo shipped >"$d/f" ;;
       *:/unreadable/.) rm -rf "$d"; exit 1 ;;
+      *:/scratch/.) mode=3750 ;;
+      *:/var/lib/postgresql/data/.) mode=1777 ;;
     esac
-    tar -cf - -C "$d" .
+    chmod "$mode" "$d"
+    # Not root's, as in an image whose service runs as its own user.
+    case "$(tar --version)" in
+      *"GNU tar"*) tar --owner=1000 --group=1001 -cf - -C "$d" . ;;
+      *) tar --uid 1000 --gid 1001 -cf - -C "$d" . ;;
+    esac
+    chmod 700 "$d"
     rm -rf "$d" ;;
   rm) echo "rm $*" >>"$FAKE_STATE/removed.log" ;;
   network | volume)
@@ -534,7 +545,7 @@ if [ -s "$FAKE_STATE/removed.log" ] && ! grep '^rm ' "$FAKE_STATE/removed.log" |
   fail "a container removal without -v: $(grep '^rm ' "$FAKE_STATE/removed.log" | grep -v '^rm -f -v ' | head -1)"
 fi
 # A service whose image declares a VOLUME runs with a tmpfs there; one that declares none gets none.
-if grep -q -- '--name .*-plain-db .*--tmpfs /var/lib/postgresql/data .*postgres:17$' "$FAKE_STATE/detached.log"; then ok; else
+if grep -q -- '--name .*-plain-db .*--tmpfs /var/lib/postgresql/data:uid=1000,gid=1001,mode=1777 .*postgres:17$' "$FAKE_STATE/detached.log"; then ok; else
   fail "the postgres service has no tmpfs over its VOLUME"
 fi
 if grep -- '--name .*-plain-cache ' "$FAKE_STATE/detached.log" | grep -q -- --tmpfs; then
@@ -544,9 +555,33 @@ else ok; fi
 if grep -rq 'jq: error' "$LOG"; then fail "a jq error in the run: $(grep -m1 'jq: error' "$LOG")"; else ok; fi
 # A VOLUME the image ships files in keeps them (no tmpfs); its empty one gets a tmpfs.
 seedline="$(grep -- '--name .*-plain-seed ' "$FAKE_STATE/detached.log" | tail -1)"
-case "$seedline" in *"--tmpfs /scratch "*) ok ;; *) fail "an empty VOLUME of a seeded image got no tmpfs: $seedline" ;; esac
-case "$seedline" in *"--tmpfs /seed "*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
-case "$seedline" in *"--tmpfs /unreadable "*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
+# The tmpfs takes the directory's owner and mode, or a non-root service cannot write there.
+case "$seedline" in
+  *"--tmpfs /scratch:uid=1000,gid=1001,mode=3750 "*) ok ;;
+  *) fail "an empty VOLUME of a seeded image got no tmpfs with its owner and mode: $seedline" ;;
+esac
+case "$seedline" in *"--tmpfs /seed"[:\ ]*) fail "a VOLUME the image ships files in got a tmpfs over them" ;; *) ok ;; esac
+case "$seedline" in *"--tmpfs /unreadable"[:\ ]*) fail "a VOLUME that could not be read got a tmpfs" ;; *) ok ;; esac
+# tmpfs_options reads both tars' listings, whichever one this host has. <listing>|<expected>,
+# empty where it must refuse (the VOLUME then keeps its volume).
+eval "$(sed -n '/^tmpfs_options() {$/,/^}$/p' "$SHARED/local-ci/run.sh")"
+while IFS='|' read -r listing want; do
+  is "tmpfs options of '$listing'" "$(tmpfs_options "$listing" || true)" "$want"
+done <<'EOF'
+drwx------  0 1000   1001        0 Nov 16 02:56 ./|uid=1000,gid=1001,mode=700
+drwx------ 1000/1001         0 2026-11-16 02:56 ./|uid=1000,gid=1001,mode=700
+drwxr-xr-x 0/0               0 2026-11-16 02:56 ./|uid=0,gid=0,mode=755
+drwxrwxrwt  0 999    999         0 Nov 12 15:10 ./|uid=999,gid=999,mode=1777
+drwsr-sr-t 5/6               0 2026-11-16 02:56 ./|uid=5,gid=6,mode=7755
+drwSr-Sr-T 5/6               0 2026-11-16 02:56 ./|uid=5,gid=6,mode=7644
+d-w---x--x 5/6               0 2026-11-16 02:56 ./|uid=5,gid=6,mode=211
+drwx------ vmail/vmail       0 2026-11-16 02:56 ./|
+-rw-r--r-- 0/0               0 2026-11-16 02:56 ./|
+(could not read)|
+|
+EOF
+is "tmpfs options of a directory with a file in it" \
+  "$(tmpfs_options $'drwx------ 0/0 0 2026-11-16 02:56 ./\n-rw------- 0/0 1 2026-11-16 02:56 ./f' || true)" ""
 # A run removes its own lock file on the way out.
 is "no run lock file left by finished runs" "$(find "$WORK/locks" -name 'run-*' | wc -l | tr -d ' ')" 0
 

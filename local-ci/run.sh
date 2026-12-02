@@ -1136,6 +1136,32 @@ prepare_job() {
   [ ${#job_flags[@]} -eq 0 ] || printf '%s\0' "${job_flags[@]}" > "$work/flags-$job"
 }
 
+# tmpfs_options <`tar --numeric-owner -tv` listing of a directory>: the options that give a
+# tmpfs mounted over it the same owner and mode (a tmpfs is root's otherwise, so a service that
+# runs as its image's user could not write there). Fails unless the listing is `./` alone, with
+# an owner and mode it can read: GNU tar writes `<perms> <uid>/<gid> ...`, bsdtar
+# `<perms> <links> <uid> <gid> ...`.
+tmpfs_options() {
+  local perms a b c uid gid i t mode=0
+  [[ "$1" != *$'\n'* && "$1" == *" ./" ]] || return 1
+  read -r perms a b c _ <<<"$1"
+  case "$a" in
+    */*) uid="${a%/*}" gid="${a#*/}" ;;
+    *) uid="$b" gid="$c" ;;
+  esac
+  [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || return 1
+  [[ "$perms" =~ ^d([r-][w-][xsS-]){2}[r-][w-][xtT-] ]] || return 1
+  # The three triplets, then the special bit each carries: setuid, setgid, sticky.
+  for i in 0 1 2; do
+    t="${perms:$((1 + 3 * i)):3}"
+    [[ "$t" != r?? ]] || mode=$((mode | 4 << (6 - 3 * i)))
+    [[ "$t" != ?w? ]] || mode=$((mode | 2 << (6 - 3 * i)))
+    [[ "$t" != ??[xst] ]] || mode=$((mode | 1 << (6 - 3 * i)))
+    [[ "$t" != ??[sStT] ]] || mode=$((mode | 04000 >> i))
+  done
+  printf 'uid=%s,gid=%s,mode=%o\n' "$uid" "$gid" "$mode"
+}
+
 # A prepared job's services, on a network of its own, then its checks; its output goes to
 # $work/<job>.checks.log and .proxy.log, and its checks' exit to $work/exit-<job>, written only
 # when they ran: a job with no exit file is one that could not run. In a subshell of its own,
@@ -1143,7 +1169,7 @@ prepare_job() {
 execute_job() {
   local net="$ns-job-$job" name image ready ok after checks_image no_proxy=localhost,127.0.0.1
   local names=() images=() tmpfss=() vols=() aliases=() job_flags=() i f job_exit tmpfs tmpfs_flags
-  local probe shipped
+  local probe shipped options
   local log="$work/$job.checks.log" proxy_log="$work/$job.proxy.log"
   after="$(input after)"
   checks_image="$(cat "$work/image-$job")"
@@ -1164,7 +1190,8 @@ execute_job() {
     must_match "service image" "$image" '^[A-Za-z0-9][A-Za-z0-9._/:@-]*$'
     names+=("$name")
     images+=("$image")
-    # A path the image declares a VOLUME at, and ships nothing in, gets a tmpfs: a test
+    # A path the image declares a VOLUME at, and ships nothing in, gets a tmpfs with the
+    # directory's owner and mode: a test
     # database is throwaway, is faster in memory, and would otherwise be an anonymous volume on
     # disk for every run. One the image does ship files in keeps its anonymous volume, which
     # starts with those files where a tmpfs would start empty (`rm -v`, and the sweep, remove
@@ -1185,8 +1212,8 @@ execute_job() {
         # Only a directory read as empty (it lists as `./` alone) gets a tmpfs. Anything else,
         # including a probe that failed, keeps the volume: a tmpfs over files the image ships
         # breaks the service, where a volume merely costs disk until it is removed.
-        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar -tf - 2>/dev/null)" || shipped="(could not read)"
-        if [ "$shipped" = "./" ]; then tmpfs="${tmpfs:+$tmpfs }$f"; fi
+        shipped="$(docker cp "$probe:$f/." - 2>/dev/null | tar --numeric-owner -tvf - 2>/dev/null)" || shipped="(could not read)"
+        if options="$(tmpfs_options "$shipped")"; then tmpfs="${tmpfs:+$tmpfs }$f:$options"; fi
       done
       docker rm -f -v "$probe" >/dev/null 2>&1 || true
     fi

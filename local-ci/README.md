@@ -43,9 +43,11 @@ serialises the jobs within one run.
 **A run leaves nothing behind**, however it ends:
 
 - A service gets a `--tmpfs` at each path its image declares a `VOLUME` at and ships no files
-  in, so a database writes nothing to disk (and runs in memory). A `VOLUME` the image does ship
-  files in keeps its anonymous volume, which starts with them. Every container removal is
-  `docker rm -v`, which takes those volumes with it.
+  in, with that directory's owner and mode, so a database writes nothing to disk (and runs in
+  memory) and a service that runs as its image's user can write there. A `VOLUME` the image does
+  ship files in, or whose owner and mode cannot be read, keeps its anonymous volume, which
+  starts with what the image has. Every container removal is `docker rm -v`, which takes those
+  volumes with it.
 - Every run holds an `flock` on `<LOCAL_CI_LOCKS_DIR>/run-<ns>` for its whole life, and first
   removes the containers, networks and volumes labelled `local-ci.run` for any run whose lock
   it can take: a run killed, crashed or cut off by a Docker restart skipped its own cleanup.
