@@ -1,0 +1,489 @@
+# Reusable workflow: CI for a Go service.
+#
+# The Go counterpart to node-pnpm-ci.yml, and deliberately the same shape: every step
+# opts out by passing "" for its command, the job is named `CI` so consumers report the
+# check as "<caller job id> / CI", and project-specific gates go in the command inputs
+# rather than being baked in here.
+#
+# Consumer repos call this from their ci.yml:
+#   jobs:
+#     ci:
+#       uses: tinbee/ci-workflows/.github/workflows/go-ci.yml@v1
+#       with:
+#         buf: true
+#         sqlc_version: "1.31.1"
+#         generate_command: |
+#           buf generate
+#           sqlc generate
+#         generated_paths: internal/proto internal/cp/store/db
+#         lint_command: make lint
+#         golangci_version: v2.14
+#         post_command: make build-agent-linux
+#         goprivate: "github.com/EXAMPLE_ORG/*"
+#         private_module_app_client_id: <app-client-id>
+#       secrets:
+#         private_module_app_key: ${{ secrets.PRIVATE_GO_MODULES_APP_KEY }}
+#
+# NOTE ON THE CHECK NAME. Moving a repo from an inline CI job onto this workflow CHANGES
+# the check-run name: an inline job named `CI` reports `CI`, while a job that calls this
+# reports `<job id> / CI`. Any required-status-check ruleset pinned to the old name must
+# be updated in the same change, or every check goes green and every PR stays blocked
+# with nothing red to explain it.
+
+name: Go CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runner label the jobs run on. Empty (the default) means the caller's `CI_RUNS_ON` variable (an org variable, visible to private repos only, pointing them at Tin Bee's self-hosted runner), and when that is unset too, GitHub's `ubuntu-latest`. Public repos never see the variable, so they stay on GitHub's free runners."
+        type: string
+        required: false
+        default: ""
+      go_version_file:
+        description: "File the Go version is read from. Keeps CI and the module in step."
+        type: string
+        default: "go.mod"
+      working_directory:
+        description: >-
+          Directory holding the Go module, relative to the repo root. Not every repo has
+          it at the top: a service mid-port may keep the Go module beside the one it is
+          replacing.
+        type: string
+        default: "."
+      pre_command:
+        description: >-
+          Runs after toolchain setup and private dependency fetch, from the repository root. For starting a database the
+          tests need: this workflow owns the job, so a caller cannot add a `services:`
+          block of its own.
+        type: string
+        default: ""
+      buf:
+        description: "Install buf (protobuf codegen). Only needed if generate_command uses it."
+        type: boolean
+        default: false
+      sqlc_version:
+        description: >-
+          sqlc version to install. Empty to skip. Pin it: sqlc writes its own version
+          into the generated output, so a floating version makes the freshness check
+          below fail for whoever is on a different one.
+        type: string
+        default: ""
+      generate_command:
+        description: "Regenerates committed code (buf/sqlc/mockgen). Paired with generated_paths."
+        type: string
+        default: ""
+      generated_paths:
+        description: >-
+          Space-separated paths the freshness check diffs after generate_command. This is
+          the gate that matters: generated code that is committed but stale still
+          COMPILES, and only fails later in a way that looks unrelated.
+        type: string
+        default: ""
+      lint_command:
+        description: "Project lint beyond golangci-lint (e.g. `make lint`). Empty to skip."
+        type: string
+        default: ""
+      golangci_version:
+        description: >-
+          golangci-lint version, e.g. "v2.14". Empty to skip the action entirely. It must
+          be a v2: the action pinned below dropped golangci-lint v1.
+        type: string
+        default: ""
+      build_command:
+        description: "Build gate."
+        type: string
+        default: "go build ./..."
+      test_command:
+        description: >-
+          Test gate. The race detector is on by default and should stay on for anything
+          with concurrent moving parts -- a data race that only appears under load is the
+          most expensive kind to find later. Runs with GOFLAGS -count=1, so no result
+          is ever served from the test cache; an explicit -count here still wins.
+        type: string
+        default: "go test -race ./..."
+      post_command:
+        description: "Runs last, after tests pass. Cross-compiles, artifact builds, extra gates."
+        type: string
+        default: ""
+      govulncheck:
+        description: "Scan for known vulnerabilities in REACHABLE code, not merely in the module graph."
+        type: boolean
+        default: true
+      gofmt_check:
+        description: >-
+          Fail when `gofmt -l` names any file outside vendor/. Checked as emptiness of
+          its output, because gofmt exits 0 whether or not files need formatting.
+        type: boolean
+        default: true
+      tidy_check:
+        description: >-
+          Fail when `go mod tidy` would change go.mod or go.sum (`go mod tidy -diff`).
+          Off by default: turn it on once the module is tidy, or the first run fails.
+        type: boolean
+        default: false
+      timeout_minutes:
+        type: number
+        default: 20
+      env_json:
+        description: 'Extra env for every step, as JSON: {"FOO":"bar"}.'
+        type: string
+        default: "{}"
+      goprivate:
+        description: >-
+          Comma-separated module-path globs to fetch DIRECTLY rather than through
+          proxy.golang.org, e.g. "github.com/EXAMPLE_ORG/*". Required for any private module:
+          the public proxy and checksum database cannot see a private repo, and the
+          failure is a 404 from the proxy that reads like a typo in the module path.
+          Pair it with ONE credential -- private_module_app_client_id plus the
+          private_module_app_key secret, or the private_module_ssh_key secret. Each half
+          is useless alone.
+        type: string
+        default: ""
+      private_module_repositories:
+        description: "Optional list of repositories the Go App token can read, comma or newline separated. Omit to use the App installation scope."
+        type: string
+        default: ""
+      private_module_app_client_id:
+        description: >-
+          Client ID (not the App ID) of a GitHub App installed, with Contents: read, on
+          the repos holding the private modules. Pair it with the private_module_app_key
+          secret. Not a secret: it names the App, and the key is what authenticates. One
+          App reads every repo it is installed on, so prefer it to a deploy key, which
+          opens exactly one repo.
+        type: string
+        default: ""
+    secrets:
+      private_module_app_key:
+        description: >-
+          Private key (PEM) of the GitHub App named by private_module_app_client_id. The
+          job mints a read-only token for the App's installation on the goprivate owner,
+          which expires within the hour and is revoked when the job ends.
+        required: false
+      private_module_ssh_key:
+        description: >-
+          Private half of a read-only DEPLOY KEY on the repo holding the private modules
+          (not this repo). Loaded into an ssh-agent during dependency fetch, with an insteadOf rewrite
+          so the HTTPS URL the Go toolchain asks for is fetched over SSH.
+
+          Needed because a repo's own GITHUB_TOKEN cannot read another repo, and cannot
+          read ANY repo in another org -- which is the usual case for a shared module.
+
+          A deploy key opens exactly one repo, so it suits one private module repo; for
+          more, use the App (private_module_app_client_id). Set one credential, not both.
+
+          Omit both and nothing happens: the step no-ops, so public-module repos are
+          unaffected.
+        required: false
+
+jobs:
+  CI:
+    name: CI
+    runs-on: ${{ inputs.runs_on || vars.CI_RUNS_ON || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    # Declared here because a reusable workflow otherwise inherits the CALLING repo's
+    # default token, which is read-write wherever that repo has not tightened it. Nothing
+    # in this job writes to the repo, so a compromised action gets a read-only token.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # No Actions cache when goprivate is set. setup-go's cache holds the module cache
+      # (the private modules' SOURCE) and the build cache compiled from it, and a cache
+      # can be restored by any workflow run in the repo -- including a pull request from
+      # a fork on a public caller, and people who can push to the caller but cannot read
+      # the private repo. Two steps cache, and both are switched off together: this one
+      # and golangci-lint's own cache. (The setup-go inside govulncheck-action never
+      # caches; see that step.)
+      # The cost is a cold module download on each run, for repos with private modules.
+      #
+      # This step resolves the Go version once: go.mod's toolchain line if it has one,
+      # else its go line. Later steps take its go-version output rather than reading
+      # go.mod again, because not every setup-go reads the toolchain line.
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: ${{ inputs.working_directory }}/${{ inputs.go_version_file }}
+          cache: ${{ inputs.goprivate == '' }}
+          cache-dependency-path: ${{ inputs.working_directory }}/go.sum
+
+      - name: Validate private Go module authentication
+        id: private
+        env:
+          PRIVATE_MODULE_SSH_KEY: ${{ secrets.private_module_ssh_key }}
+          PRIVATE_MODULE_APP_KEY: ${{ secrets.private_module_app_key }}
+          APP_CLIENT_ID: ${{ inputs.private_module_app_client_id }}
+          GOPRIVATE_IN: ${{ inputs.goprivate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GOPRIVATE_IN}${APP_CLIENT_ID}${PRIVATE_MODULE_APP_KEY}${PRIVATE_MODULE_SSH_KEY}" ]; then
+            exit 0
+          fi
+          [ -n "$GOPRIVATE_IN" ] || { echo '::error::Set goprivate when using private Go credentials.'; exit 1; }
+          if [ -n "$APP_CLIENT_ID" ] && [ -n "$PRIVATE_MODULE_APP_KEY" ] && [ -z "$PRIVATE_MODULE_SSH_KEY" ]; then
+            mode=app
+          elif [ -z "${APP_CLIENT_ID}${PRIVATE_MODULE_APP_KEY}" ] && [ -n "$PRIVATE_MODULE_SSH_KEY" ]; then
+            mode=ssh
+          else
+            echo '::error::Supply one private Go credential. Use both App inputs or a read-only deploy key.'
+            exit 1
+          fi
+
+          IFS=',' read -ra globs <<< "$GOPRIVATE_IN"
+          owner=''
+          for glob in "${globs[@]}"; do
+            if ! [[ "$glob" =~ ^github\.com/([A-Za-z0-9-]+)(/|$) ]]; then
+              echo '::error::Private module credentials support a github.com owner.'
+              exit 1
+            fi
+            if [ -n "$owner" ] && [ "$owner" != "${BASH_REMATCH[1]}" ]; then
+              echo '::error::Private module credentials must target one owner.'
+              exit 1
+            fi
+            owner="${BASH_REMATCH[1]}"
+          done
+          printf 'mode=%s\nowner=%s\n' "$mode" "$owner" >> "$GITHUB_OUTPUT"
+
+      - name: Private Go modules (App token)
+        id: app-token
+        if: steps.private.outputs.mode == 'app'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.private_module_app_client_id }}
+          private-key: ${{ secrets.private_module_app_key }}
+          owner: ${{ steps.private.outputs.owner }}
+          repositories: ${{ inputs.private_module_repositories }}
+          permission-contents: read
+
+      - name: Fetch private Go modules before running project code
+        if: steps.private.outputs.mode != ''
+        env:
+          OWNER: ${{ steps.private.outputs.owner }}
+          MODE: ${{ steps.private.outputs.mode }}
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          SSH_KEY: ${{ secrets.private_module_ssh_key }}
+          GOPRIVATE: ${{ inputs.goprivate }}
+          TIDY: ${{ inputs.tidy_check }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=$(mktemp -d)
+          source=$(cd "$source" && pwd -P)
+          known_hosts=''
+          cleanup() {
+            if [ -n "$known_hosts" ]; then
+              ssh-agent -k >/dev/null 2>&1 || true
+              rm -f "$known_hosts"
+            fi
+            rm -rf "$source"
+          }
+          trap cleanup EXIT
+          git archive HEAD | tar -xf - -C "$source"
+          cd -P "$source/$WORKING_DIRECTORY"
+          case "$PWD/" in "$source/"*) ;; *) echo '::error::Invalid Go working directory.'; exit 1 ;; esac
+
+          export GIT_CONFIG_COUNT=1 GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_VALUE_0="https://github.com/$OWNER/"
+          export GOTOOLCHAIN=local GOVCS='private:git,public:off'
+          if [ "$MODE" = app ]; then
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/$OWNER/.insteadOf"
+          else
+            known_hosts=$(mktemp)
+            eval "$(ssh-agent -s)" > /dev/null
+            printf '%s\n' "$SSH_KEY" | ssh-add - 2>/dev/null
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known_hosts"
+            export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts"
+            export GIT_CONFIG_KEY_0="url.git@github.com:$OWNER/.insteadOf"
+          fi
+
+          # These Go commands load module metadata and source. They do not run packages.
+          go mod download
+          if [ "$TIDY" = true ]; then
+            # Leave the drift verdict to the ordinary tidy step.
+            go mod tidy -diff || echo '::notice::Check the tidy verdict in the later Go check.'
+          fi
+          printf 'GOPRIVATE=%s\n' "$GOPRIVATE" >> "$GITHUB_ENV"
+
+      # Exported into $GITHUB_ENV rather than applied as a step-level `env:` map.
+      # `env: ${{ fromJSON(inputs.env_json) }}` looks reasonable and does not load --
+      # GitHub rejects an expression as the whole env map, and the run fails at
+      # WORKFLOW level, which reports as the filename with no job and no annotation.
+      # Same approach as node-pnpm-ci.yml.
+      - name: Set env from env_json input
+        if: inputs.env_json != '{}' && inputs.env_json != ''
+        shell: bash
+        env:
+          ENV_JSON: ${{ inputs.env_json }}
+        run: |
+          set -euo pipefail
+          vars=$(jq -er '
+            if type != "object" or any(to_entries[];
+              (.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or
+              (.value | tostring | test("[\\r\\n\\u0000]")))
+            then error("env_json needs one-line environment values")
+            else to_entries | map("\(.key)=\(.value)") | join("\n") end
+          ' <<< "$ENV_JSON")
+          printf '%s\n' "$vars" >> "$GITHUB_ENV"
+
+      - name: Pre-command
+        if: inputs.pre_command != ''
+        run: ${{ inputs.pre_command }}
+
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        if: inputs.buf
+        with:
+          setup_only: true
+
+      - uses: sqlc-dev/setup-sqlc@bac53b7fb28c039a6c7f5736fd1e89744021bdd6 # v5
+        if: inputs.sqlc_version != ''
+        with:
+          sqlc-version: ${{ inputs.sqlc_version }}
+
+      # Regenerate, then diff. A stale generated file is the failure this catches, and it
+      # is invisible otherwise: the tree compiles and the tests pass against the old
+      # shape until something reads a column or field that is no longer there.
+      - name: Generated code is current
+        if: inputs.generate_command != ''
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          ${{ inputs.generate_command }}
+          drift=$(git status --porcelain --untracked-files=all -- ${{ inputs.generated_paths }})
+          if [ -n "$drift" ]; then
+            echo "::error::generated code is stale -- regenerate and commit"
+            exit 1
+          fi
+
+      - name: Lint
+        if: inputs.lint_command != ''
+        working-directory: ${{ inputs.working_directory }}
+        run: ${{ inputs.lint_command }}
+
+      # v9, not v6: golangci-lint v2 is rejected outright by action v6 with "invalid
+      # version string 'v2.14' ... you must update to golangci-lint-action v7". Every
+      # config here is on golangci-lint v2, so the action has to be v7 or newer; v9 also
+      # runs on node24, which v6 no longer does.
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        if: inputs.golangci_version != ''
+        with:
+          version: ${{ inputs.golangci_version }}
+          working-directory: ${{ inputs.working_directory }}
+          # See setup-go: no Actions cache with private modules.
+          skip-cache: ${{ inputs.goprivate != '' }}
+
+      - name: gofmt
+        if: inputs.gofmt_check
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          # The EMPTINESS of the output is the signal: gofmt -l prints the files needing
+          # formatting and exits 0 either way, so `gofmt -l .` on its own never fails.
+          # vendor/ is third-party code, and some of it is not gofmt-clean (aws
+          # smithy-go), so `gofmt -l .` failed every vendored module. -r: no Go files
+          # at all must not leave gofmt reading stdin.
+          unformatted=$(find . -path ./vendor -prune -o -name '*.go' -type f -print0 | xargs -0 -r gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would change these files:"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      # -diff changes nothing: it prints the diff tidy would make and exits 1 when there is
+      # one. Without a check, a dependency bump made with `go get` and no tidy leaves stale
+      # requires and go.sum lines that nothing notices.
+      - name: go.mod and go.sum are tidy
+        if: inputs.tidy_check
+        working-directory: ${{ inputs.working_directory }}
+        run: go mod tidy -diff
+
+      - name: Build
+        if: inputs.build_command != ''
+        working-directory: ${{ inputs.working_directory }}
+        run: ${{ inputs.build_command }}
+
+      # setup-go's cache restores GOCACHE, and GOCACHE holds test results too. Go keys a
+      # cached pass on the code and the env vars a test reads, not on anything outside
+      # the process -- the Postgres it migrates, a container, the network -- so without
+      # this an integration test can report "(cached)" and never run. Set through
+      # GOFLAGS rather than appended to the command, so it also reaches a `go test`
+      # inside `make test`; GOFLAGS applies a flag only to commands that know it, and a
+      # -count on the command line overrides it. Appended, so a caller's GOFLAGS from
+      # env_json (-mod=vendor, say) survives.
+      - name: Test
+        if: inputs.test_command != ''
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          export GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1"
+          ${{ inputs.test_command }}
+
+      - name: Known vulnerabilities in reachable code
+        id: vuln
+        if: inputs.govulncheck
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
+        with:
+          # The exact version the setup-go step above installed. Not go-version-file:
+          # the setup-go inside this action (v6.2.0) reads only the go line, so a
+          # library declaring `go 1.27.0` + `toolchain go1.27.4` was scanned on
+          # 1.27.0 and failed on standard-library bugs 1.27.4 fixes. Not the
+          # default either: `stable` is the newest Go in setup-go's manifest, which
+          # lags a release, so go.mod at go1.27.2 against manifest-stable go1.27.1
+          # stops with "go.mod requires go >= 1.27.2".
+          go-version-input: ${{ steps.go.outputs.go-version }}
+          go-package: ./...
+          work-dir: ${{ inputs.working_directory }}
+          # Never: the setup-go step above already restored this module cache and build
+          # cache, under the same key, so restoring them again only untars over files
+          # that exist -- thousands of `tar: ... File exists` errors per run, burying
+          # real annotations. It also leaves nothing for private modules to leak.
+          cache: false
+
+      # When the scan fails, say whether a newer Go is the fix. A Go patch release that
+      # fixes a standard-library vulnerability turns this red in every Go repo at once,
+      # on pull requests that did not cause it, and the trace above does not say that
+      # the fix is the version in go.mod. Diagnostic only: it runs after the failure and
+      # cannot turn the job green, so it never errors out itself.
+      - name: Is the fix a newer Go?
+        if: failure() && steps.vuln.outcome == 'failure'
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          VERSION_FILE: ${{ inputs.go_version_file }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # The action installed it here, with the Go this job set up.
+          gv="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "$gv" ]; then
+            echo "govulncheck is not at ${gv}; no diagnosis."
+            exit 0
+          fi
+          # JSON output exits 0 whatever it finds. A finding is reachable when its
+          # trace's first frame names a function.
+          reachable=$("$gv" -format json ./... 2>/dev/null \
+            | jq -s '[.[] | .finding? | select(. != null and .trace[0].function != null)]' 2>/dev/null)
+          if [ -z "$reachable" ] || [ "$(jq length <<< "$reachable")" = 0 ]; then
+            echo "No reachable finding in govulncheck's JSON; no diagnosis."
+            exit 0
+          fi
+          in_deps=$(jq '[.[] | select(.trace[0].module != "stdlib") | .osv] | unique | length' <<< "$reachable")
+          unfixed=$(jq '[.[] | select(.trace[0].module == "stdlib" and (.fixed_version // "") == "") | .osv] | unique | length' <<< "$reachable")
+          fixed_in=$(jq -r '.[] | select(.trace[0].module == "stdlib") | .fixed_version // empty | ltrimstr("v")' <<< "$reachable" | sort -V | tail -1)
+          stdlib=$(jq -r '[.[] | select(.trace[0].module == "stdlib") | .osv] | unique | join(", ")' <<< "$reachable")
+
+          if [ -z "$fixed_in" ]; then
+            echo "No standard-library finding has a fix; the findings above are in dependencies or unfixed."
+            exit 0
+          fi
+          bump="Bump the Go version in ${VERSION_FILE} (its toolchain line if it has one, else its go line) to ${fixed_in}, and anything else that pins it, such as a Dockerfile. If this repo calls go-toolchain-bump.yml, that pull request is opened for you; run the workflow by hand to have it now."
+          if [ "$in_deps" = 0 ] && [ "$unfixed" = 0 ]; then
+            echo "::error title=Fixed by a newer Go::Every reachable vulnerability is in the Go standard library (${stdlib}) and Go ${fixed_in} fixes it. ${bump}"
+          else
+            echo "::error title=Partly fixed by a newer Go::Go ${fixed_in} fixes the standard-library findings (${stdlib}). ${in_deps} more are in dependencies and ${unfixed} in the standard library have no fix yet; those need their own change. ${bump}"
+          fi
+
+      - name: Post-command
+        if: inputs.post_command != ''
+        working-directory: ${{ inputs.working_directory }}
+        run: ${{ inputs.post_command }}

@@ -1,0 +1,181 @@
+name: DB migration call-out (reusable)
+
+# Reusable workflow: when a PR adds or modifies database migration
+# files, post a sticky PR comment containing the full SQL body of each
+# changed migration plus a destructive-operation scan, and label the PR
+# `db-migration`. Makes schema changes impossible to miss in review —
+# the reviewer's job is to READ the SQL, not to trust the ORM.
+#
+# Consumer repos call this from their ci.yml on pull_request:
+#   db-migration-callout:
+#     if: github.event_name == 'pull_request'
+#     uses: tinbee/ci-workflows/.github/workflows/db-migration-callout.yml@v1
+#     with:
+#       migration_globs: apps/api/prisma/migrations/**/migration.sql
+#
+# The destructive-op regex is the canonical list from the db-migrations
+# rule: DROP TABLE / DROP COLUMN / TRUNCATE / ALTER COLUMN ... TYPE /
+# ALTER COLUMN ... SET NOT NULL / bare DELETE FROM. DROP INDEX,
+# DROP CONSTRAINT, and DROP NOT NULL are deliberately NOT flagged.
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runner label the jobs run on. Empty (the default) means the caller's `CI_RUNS_ON` variable (an org variable, visible to private repos only, pointing them at Tin Bee's self-hosted runner), and when that is unset too, GitHub's `ubuntu-latest`. Public repos never see the variable, so they stay on GitHub's free runners."
+        type: string
+        required: false
+        default: ""
+      migration_globs:
+        description: "Newline-separated git pathspecs matching migration files (e.g. apps/api/drizzle/*.sql)."
+        type: string
+        required: true
+      label:
+        description: "Label to apply to PRs that contain migration changes."
+        type: string
+        default: "db-migration"
+      max_file_chars:
+        description: "Per-file SQL truncation limit for the PR comment."
+        type: number
+        default: 12000
+
+jobs:
+  callout:
+    runs-on: ${{ inputs.runs_on || vars.CI_RUNS_ON || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    concurrency:
+      group: db-migration-callout-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed migration files
+        id: detect
+        shell: bash
+        env:
+          GLOBS: ${{ inputs.migration_globs }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          pathspecs=()
+          while IFS= read -r g; do
+            g=$(echo "$g" | xargs)
+            [ -z "$g" ] && continue
+            pathspecs+=(":(glob)$g")
+          done <<< "$GLOBS"
+          if ! git cat-file -e "$BASE_SHA^{commit}"; then
+            git fetch --no-tags origin "$BASE_SHA"
+          fi
+          [ "${#pathspecs[@]}" -gt 0 ] || { echo '::error::No migration paths configured.'; exit 1; }
+          git diff -z --name-only --diff-filter=ACMR "$BASE_SHA"...HEAD -- "${pathspecs[@]}" > "$RUNNER_TEMP/migrations.paths"
+          if [ -s "$RUNNER_TEMP/migrations.paths" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build comment body
+        if: steps.detect.outputs.found == 'true'
+        shell: bash
+        env:
+          MAX_CHARS: ${{ inputs.max_file_chars }}
+        run: |
+          set -euo pipefail
+          DESTRUCTIVE_RE='(^|[[:space:]])(DROP[[:space:]]+TABLE|DROP[[:space:]]+COLUMN|TRUNCATE|ALTER[[:space:]]+COLUMN[[:space:]]+[^[:space:]]+[[:space:]]+TYPE|ALTER[[:space:]]+COLUMN[[:space:]]+[^[:space:]]+[[:space:]]+SET[[:space:]]+NOT[[:space:]]+NULL|DELETE[[:space:]]+FROM[[:space:]]+[^[:space:]]+[[:space:]]*;)'
+          {
+            echo '<!-- db-migration-callout -->'
+            echo '## 🗄️ Database migration in this PR'
+            echo
+            echo 'This PR changes migration files. **Read the SQL below before approving** — do not trust that the ORM generated the intended statements (renames become DROP+ADD, etc).'
+          } > "$RUNNER_TEMP/migrations.md"
+          any_destructive=false
+          while IFS= read -r -d '' f; do
+            [ -z "$f" ] && continue
+            if [ ! -f "$f" ] || [ -L "$f" ]; then
+              echo "::error::Migration must be a regular file: $f"
+              exit 1
+            fi
+            hits=$(grep -inE -- "$DESTRUCTIVE_RE" "$f" | grep -ivE 'on[[:space:]]+delete' || true)
+            [ -n "$hits" ] && any_destructive=true
+            {
+              echo
+              echo "### \`$f\`"
+              if [ -n "$hits" ]; then
+                echo
+                echo '> [!WARNING]'
+                echo '> **Destructive operations detected** — confirm the expand/contract phase and data-loss intent:'
+                while IFS= read -r h; do
+                  echo "> - line ${h%%:*}: \`$(echo "${h#*:}" | xargs | cut -c1-160)\`"
+                done <<< "$hits"
+              fi
+              echo
+              echo '```sql'
+              head -c "$MAX_CHARS" -- "$f"
+              if [ "$(wc -c < "$f")" -gt "$MAX_CHARS" ]; then
+                printf '\n-- … truncated (%s bytes total) — read the full file in the diff\n' "$(wc -c < "$f")"
+              fi
+              echo '```'
+            } >> "$RUNNER_TEMP/migrations.md"
+          done < "$RUNNER_TEMP/migrations.paths"
+          {
+            echo
+            if [ "$any_destructive" = true ]; then
+              echo '**Destructive checklist:** which expand/contract phase is this? What data is lost and why is that safe? Is the deploy snapshot/backup path in place?'
+            else
+              echo '_The scan found no matching destructive statements. Review the SQL before approving._'
+            fi
+          } >> "$RUNNER_TEMP/migrations.md"
+          cat "$RUNNER_TEMP/migrations.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update sticky comment + label
+        if: steps.detect.outputs.found == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+          # Match on the author as well as the marker: anyone who can
+          # comment can post the marker, and adopting their comment would
+          # hand them the warning to edit away. github.token posts as
+          # github-actions[bot], a login no user can register.
+          existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- db-migration-callout -->")))][0].id // empty')
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F "body=@$RUNNER_TEMP/migrations.md" > /dev/null
+            echo "Updated existing call-out comment $existing"
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/migrations.md" > /dev/null
+            echo "Posted call-out comment"
+          fi
+          gh label create "$LABEL" --color B60205 \
+            --description "PR contains database migration changes" --force 2>/dev/null || true
+          gh api -X POST "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" > /dev/null || true
+
+      - name: Clear stale call-out (migrations removed from PR)
+        if: steps.detect.outputs.found == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+          # Same author filter as the post step: only our own call-out.
+          existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- db-migration-callout -->")))][0].id // empty')
+          if [ -n "$existing" ]; then
+            printf '<!-- db-migration-callout -->\n## 🗄️ Database migration in this PR\n\n_This PR no longer contains migration changes._\n' > "$RUNNER_TEMP/migrations.md"
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F "body=@$RUNNER_TEMP/migrations.md" > /dev/null
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$LABEL" > /dev/null 2>&1 || true
+          fi

@@ -1,0 +1,378 @@
+# Run a same-repository, maintainer-requested review of a single commit.
+# Only the publisher gets a token that can write to a pull request.
+name: Claude review (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runner label the job runs on. Empty (the default) means GitHub's `ubuntu-latest`. The org-wide `CI_RUNS_ON` is deliberately NOT read: see the comment on the job. Must name a runner that gives every job a fresh machine: the model has a file-write tool while it reads untrusted PR content (README, \"Where jobs run\")."
+        type: string
+        required: false
+        default: ""
+      ci_check_name:
+        description: >-
+          The exact check-run name to wait for. This is the input most likely to be
+          wrong: a repo whose CI is a job that CALLS a reusable workflow reports the
+          check as "<caller job id> / <inner job name>" -- e.g. "ci / CI", NOT "CI".
+          Get it wrong and the wait never sees success, so every review is skipped
+          after a 30-minute wait. The step names the mismatch explicitly rather than
+          just timing out. Confirm with:
+            gh api repos/OWNER/REPO/commits/SHA/check-runs --jq '.check_runs[].name'
+          Defaults to the shared-workflow form, because delegating CI to
+          node-pnpm-ci.yml or go-ci.yml is the house pattern here and an inline CI job
+          is the exception. A repo with an inline job named `CI` passes "CI".
+        type: string
+        default: "ci / CI"
+      label:
+        description: "The label that requests a review. Consumed as the job's first step."
+        type: string
+        default: "claude-review"
+      model_label_prefix:
+        description: >-
+          A label named `<prefix><model>[:<effort>]` requests a review with that model (and
+          optionally effort) instead of the `model` / `effort` defaults -- for example
+          `claude-review:sonnet`, or `claude-review:claude-opus-5-5:max`. The model is passed
+          to the CLI as given, so a new model needs only a new label. Set to "" to turn
+          this off.
+        type: string
+        default: "claude-review:"
+      project_context:
+        description: >-
+          One or two sentences telling the reviewer what this service IS and what
+          language it is in. Without it the model infers the domain from the diff,
+          which is exactly the guesswork this is meant to avoid.
+        type: string
+        default: ""
+      project_rules:
+        description: "Path in the caller's repo to its own invariants. Skipped when absent."
+        type: string
+        default: "docs/review-rules/README.md"
+      rules_ref:
+        description: >-
+          Ref of this repository to take the shared review-rules from. Defaults to the
+          floating major so the rules move with the workflow; pin to a full version to
+          freeze what a review is held to.
+        type: string
+        default: "v1"
+      model:
+        description: "Default model for the review: the alias `opus`, i.e. the latest Opus. A `<prefix><model>` label overrides it for one PR."
+        type: string
+        default: "opus"
+      effort:
+        description: "Default effort level passed to the CLI: low, medium, high, xhigh or max."
+        type: string
+        default: "high"
+      max_turns:
+        description: "Maximum turns for the structured review."
+        type: number
+        default: 200
+      ci_wait_attempts:
+        description: "Polls of 20s each while waiting for CI. 90 = 30 minutes."
+        type: number
+        default: 90
+      show_full_output:
+        description: "Deprecated compatibility input. Hosted reviews keep transcripts out of Actions logs."
+        type: boolean
+        default: false
+      anthropic_federation_rule_id:
+        description: >-
+          Workload identity federation rule (fdrl_...). With anthropic_organization_id set,
+          the review authenticates by exchanging the job's GitHub OIDC token instead of using
+          CLAUDE_CODE_OAUTH_TOKEN, which is then not read. Not a secret.
+        type: string
+        default: ""
+      anthropic_organization_id:
+        description: "Anthropic organization UUID, for workload identity federation. Not a secret."
+        type: string
+        default: ""
+      anthropic_service_account_id:
+        description: "Service account (svac_...) the federated credential acts as. Not a secret."
+        type: string
+        default: ""
+      anthropic_workspace_id:
+        description: >-
+          Workspace (wrkspc_...) for workload identity federation; optional when the rule
+          targets a single workspace. Not a secret.
+        type: string
+        default: ""
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: >-
+          OAuth token from `claude setup-token`. Required unless the anthropic_* federation
+          inputs are set; the review cannot run without one or the other.
+        required: false
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  request:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == inputs.label ||
+       (inputs.model_label_prefix != '' && startsWith(github.event.label.name, inputs.model_label_prefix)))
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    outputs:
+      model: ${{ steps.model.outputs.model }}
+      effort: ${{ steps.model.outputs.effort }}
+    steps:
+      - name: Authorize requester and consume the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ github.event.label.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" --jq '.permission')
+          case "$role" in
+            admin|maintain|write) ;;
+            *) echo '::error::A maintainer with write access must request the review.'; exit 1 ;;
+          esac
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label "$LABEL"
+
+      - name: Resolve model and effort
+        id: model
+        env:
+          LABEL: ${{ github.event.label.name }}
+          BASE_LABEL: ${{ inputs.label }}
+          PREFIX: ${{ inputs.model_label_prefix }}
+          MODEL: ${{ inputs.model }}
+          EFFORT: ${{ inputs.effort }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$LABEL" != "$BASE_LABEL" ]; then
+            spec="${LABEL#"$PREFIX"}"
+            MODEL="${spec%%:*}"
+            if [[ "$spec" == *:* ]]; then EFFORT="${spec#*:}"; fi
+          fi
+          [[ "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(\[[0-9]+[km]\])?$ ]] \
+            || { echo '::error::Invalid review model.'; exit 1; }
+          case "$EFFORT" in
+            low|medium|high|xhigh|max) ;;
+            *) echo '::error::Invalid review effort.'; exit 1 ;;
+          esac
+          printf 'model=%s\neffort=%s\n' "$MODEL" "$EFFORT" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: request
+    if: github.event.pull_request.draft == false
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      ci: ${{ steps.ci.outputs.result }}
+      findings: ${{ steps.review.outputs.structured_output }}
+    steps:
+      - name: Check a credential is configured
+        env:
+          HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          RULE: ${{ inputs.anthropic_federation_rule_id }}
+          ORG: ${{ inputs.anthropic_organization_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$RULE" ] && [ -n "$ORG" ]; then exit 0; fi
+          if [ -z "$RULE$ORG" ] && [ "$HAS_TOKEN" = true ]; then exit 0; fi
+          echo '::error::Configure both federation IDs or supply a Claude OAuth token.'
+          exit 1
+
+      - name: Wait for CI on this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          CHECK_NAME: ${{ inputs.ci_check_name }}
+          ATTEMPTS: ${{ inputs.ci_wait_attempts }}
+        run: |
+          set -euo pipefail
+          # Check-runs from pull_request workflows attach to the PR head SHA. Every page
+          # is read and the newest matching run wins (reruns); an API hiccup counts as
+          # "still pending" rather than failing this job.
+          url="repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs"
+          seen_any=no
+          for _ in $(seq 1 "$ATTEMPTS"); do
+            # One "<id> <conclusion>" line per matching run; highest id is newest. ids
+            # are never null, unlike started_at on a queued run.
+            #
+            # The name reaches jq through `env`, NOT a --arg: `gh api` HAS NO --arg flag.
+            # It rejects one with "unknown flag" in under a tenth of a second, and with
+            # stderr discarded that read as "CI has not reported yet" -- so the wait
+            # failed instantly on every repo while looking like a slow-CI skip. stderr
+            # stays visible here for exactly that reason.
+            line=$(gh api --paginate "$url" \
+              --jq '.check_runs[] | select(.name == env.CHECK_NAME) | "\(.id) \(.conclusion // "pending")"' \
+              | sort -n | tail -1) || line=""
+            # `if`, not `[ -n "$line" ] && seen_any=yes`: this job runs under `bash -e`,
+            # where a bare `A && B` whose A is false is a failed command and kills the
+            # script. An empty first poll is the NORMAL case, so that form turned the
+            # common path into a hard failure.
+            if [ -n "$line" ]; then
+              seen_any=yes
+            fi
+            conclusion=$(printf '%s' "$line" | cut -d" " -f2)
+            [ -n "$conclusion" ] || conclusion=pending
+            case "$conclusion" in
+              success) echo "result=success" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              pending|null|"") sleep 20 ;;
+              *) echo "CI concluded '$conclusion' -- skipping the model review"
+                 echo "result=$conclusion" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+          done
+          # Distinguish "CI is slow" from "ci_check_name matches nothing", which is the
+          # same 30-minute timeout with a completely different fix.
+          if [ "$seen_any" = no ]; then
+            echo "::error::No check-run named '${CHECK_NAME}' exists on ${SHA}. Check the ci_check_name input: a repo whose CI calls a reusable workflow reports '<job id> / <inner job name>'. Names present on this commit:"
+            gh api --paginate "$url" --jq '.check_runs[].name' | sort -u || true
+            echo "result=no-such-check" >> "$GITHUB_OUTPUT"
+          else
+            echo "CI did not conclude within the wait -- skipping the model review"
+            echo "result=timeout" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout reviewed commit
+        if: steps.ci.outputs.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: .review-source
+
+      - name: Prepare review paths and diff
+        if: steps.ci.outputs.result == 'success'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The model action launches its tools from the workspace root. Keep
+          # the PR's files and runtime config in a separate directory.
+          rm -rf -- .shared-review-rules .review-context source
+          mkdir .review-context
+          git -C .review-source diff --no-ext-diff --no-textconv "$BASE...$HEAD_SHA" > .review-context/pr.diff
+          git -C .review-source diff --name-only "$BASE...$HEAD_SHA" > .review-context/files.txt
+          mv .review-source source
+          rm -rf -- source/.git
+
+      - name: Checkout the shared review rules
+        if: steps.ci.outputs.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tinbee/ci-workflows
+          ref: ${{ inputs.rules_ref }}
+          path: .shared-review-rules
+          persist-credentials: false
+          sparse-checkout: |
+            review-rules
+            review
+          sparse-checkout-cone-mode: false
+
+      - name: Build the review prompt
+        id: prompt
+        if: steps.ci.outputs.result == 'success'
+        env:
+          PROJECT_CONTEXT: ${{ inputs.project_context }}
+          PROJECT_RULES: ${{ inputs.project_rules }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          review=.shared-review-rules/review
+          prompt="$RUNNER_TEMP/ci-review-prompt.md"
+          printf '%s\n\n' 'The reviewed tree is under source/. Read project files there. Report file paths relative to the reviewed tree, without the source/ prefix.' > "$prompt"
+          PROJECT_RULES="source/${PROJECT_RULES:-docs/review-rules/README.md}" \
+            bash "$review/assemble.sh" local/return-structured.md >> "$prompt"
+          schema=$(jq -c . "$review/local/schema.json")
+          printf 'path=%s\nschema=%s\n' "$prompt" "$schema" >> "$GITHUB_OUTPUT"
+
+      - name: Review
+        id: review
+        if: steps.ci.outputs.result == 'success'
+        uses: anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+        env:
+          NODE_VERSION: '24'
+        with:
+          prompt_file: ${{ steps.prompt.outputs.path }}
+          claude_code_oauth_token: ${{ inputs.anthropic_federation_rule_id == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          anthropic_federation_rule_id: ${{ inputs.anthropic_federation_rule_id }}
+          anthropic_organization_id: ${{ inputs.anthropic_organization_id }}
+          anthropic_service_account_id: ${{ inputs.anthropic_service_account_id }}
+          anthropic_workspace_id: ${{ inputs.anthropic_workspace_id }}
+          show_full_output: false
+          settings: '{"disableAllHooks":true}'
+          claude_args: >-
+            --model ${{ needs.request.outputs.model }} --effort ${{ needs.request.outputs.effort }}
+            --max-turns ${{ inputs.max_turns }} --setting-sources user
+            --strict-mcp-config --mcp-config '{"mcpServers":{}}'
+            --tools "Read,Glob,Grep" --allowedTools "Read,Glob,Grep" --permission-mode dontAsk
+            --json-schema '${{ steps.prompt.outputs.schema }}'
+
+  publish:
+    needs: review
+    if: needs.review.outputs.ci == 'success'
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Publish findings for the reviewed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          FINDINGS: ${{ needs.review.outputs.findings }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          current_sha() { gh api "$endpoint" --jq 'select(.state == "open") | .head.sha'; }
+          [ "$(current_sha)" = "$SHA" ] \
+            || { echo '::error::The pull request changed during review. Request a review of the new head.'; exit 1; }
+
+          payload=$(mktemp)
+          log=$(mktemp)
+          trap 'rm -f "$payload" "$log"' EXIT
+          jq -ce --arg sha "$SHA" '
+            def finding:
+              (.file | type == "string") and (.line | type == "number" and . >= 0 and floor == .)
+              and (.severity == "minor" or .severity == "blocking")
+              and ([.summary, .failure_scenario, .fix] | all(type == "string"));
+            def text: .summary + "\n\n" + .failure_scenario + "\n\n" + .fix;
+            if (.summary | type != "string") or (.findings | type != "array" or any(.[]; finding | not))
+            then error("Missing or invalid structured review")
+            else {commit_id: $sha, event: "COMMENT",
+              body: (.summary + ([.findings[] | select(.line == 0) | "\n\n" + .file + " — " + text] | join(""))),
+              comments: [.findings[] | select(.line > 0) | {path: .file, line: .line, side: "RIGHT", body: text}]}
+            end
+          ' <<< "${FINDINGS:-null}" > "$payload"
+
+          if ! review=$(gh api "$endpoint/reviews" --method POST --input "$payload" --jq '.id' 2>"$log"); then
+            if [ "$(jq '.comments | length' "$payload")" -eq 0 ] || ! grep -q 'HTTP 422' "$log"; then
+              echo '::error::GitHub did not accept the review.'
+              exit 1
+            fi
+            [ "$(current_sha)" = "$SHA" ] || { echo '::error::The pull request head moved.'; exit 1; }
+            # GitHub rejects the entire review when an inline anchor is unavailable.
+            # Preserve each finding in the body and surface that no inline gate exists.
+            jq '.body += ([.comments[] | "\n\n" + .path + ":" + (.line | tostring) + "\n\n" + .body] | join(""))
+                | .comments = []' "$payload" > "$payload.fallback"
+            mv "$payload.fallback" "$payload"
+            review=$(gh api "$endpoint/reviews" --method POST --input "$payload" --jq '.id')
+            echo '::warning::Reviewed findings are in the review body because GitHub rejected inline anchors.'
+          fi
+          [[ "$review" =~ ^[0-9]+$ ]] || { echo '::error::GitHub returned no review ID.'; exit 1; }
+          [ "$(current_sha)" = "$SHA" ] || { echo '::error::Pull request head moved. Request a review of the new head.'; exit 1; }
+          echo "Published review $review for $SHA"

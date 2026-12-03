@@ -1,0 +1,69 @@
+name: lint
+
+# Validates all workflow files in this repo with `actionlint`.
+# Catches the kind of bugs we shipped in v1.0.0 and v1.1.0:
+#   - secrets context in `with:` of a reusable workflow call
+#   - missing required action inputs / wrong types
+#   - shellcheck issues in inline `run:` blocks
+#
+# Also runs rulesets/selftest.sh: the group files, checks.json against the
+# workflows' real job names, and apply.sh against a fake `gh`. And
+# local-ci/selftest.sh: run.sh's reuse of a job's pass, against a fake `docker`.
+#
+# Required-status-check context: "lint". This job is not called through a
+# reusable workflow, so there is no "<caller> / " prefix.
+#
+# ci.yml, not lint.yml, because local-ci (scripts/local-ci.sh) reads this file:
+# the same job runs before a push, in an offline container. So nothing here
+# downloads at run time: actionlint is a pinned `go run`, whose module
+# local-ci fetches on the host first.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    # The local-ci selftest runs run.sh about 50 times (80 s on an M-series Mac).
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.4"
+          cache: false
+
+      # A pinned version (the download script this replaced took whatever
+      # was latest). actionlint runs shellcheck on `run:` blocks when it is on
+      # PATH: preinstalled on ubuntu-latest, and in local-ci's node image.
+      - name: Run actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+
+      # jq and yq are preinstalled on ubuntu-latest. No network, no token: `gh` is
+      # replaced by a fake inside the script.
+      - name: Ruleset selftest
+        run: ./rulesets/selftest.sh
+
+      - name: Reusable workflow selftest
+        run: python3 scripts/workflow-selftest.py
+
+      # run.sh's reuse of a job's pass (.local-ci.yml `inputs`), end to end
+      # against a throwaway repository. No network, no token, no Docker:
+      # `docker` is replaced by a fake inside the script. Needs git, jq, yq.
+      - name: local-ci selftest
+        run: ./local-ci/selftest.sh

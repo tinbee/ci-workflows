@@ -1,0 +1,93 @@
+# Reusable workflow: request a Copilot code review on demand, by label.
+#
+# This is the ONLY way Copilot reviews a PR. Its automatic review is the problem this
+# replaces: a ruleset's `copilot_code_review` rule reviews every PR when it opens and,
+# with `review_on_push: true`, again on EVERY push, which is how a four-push pull request
+# collected five reviews and hit the account's rate limit.
+# Like claude-review, it runs once a PR has settled and someone asks.
+#
+# Turn the automatic review off in the same change: no ruleset group under rulesets/ has
+# a `copilot_code_review` rule, and ./rulesets/apply.sh applies them. A repo that still
+# has the rule reviews automatically whatever the label says.
+#
+# Consumer repos call this from their own copilot-review.yml:
+#   on:
+#     pull_request:
+#       types: [labeled]
+#   permissions:
+#     pull-requests: write
+#   jobs:
+#     copilot-review:
+#       # Any label raises this event; skip the job for every other one.
+#       if: github.event.label.name == 'copilot-review'
+#       uses: tinbee/ci-workflows/.github/workflows/copilot-review.yml@v1
+#
+# No secret needed: GITHUB_TOKEN with `pull-requests: write` can request a reviewer,
+# unlike the rulesets API.
+
+name: Copilot review (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runner label the jobs run on. Empty (the default) means the caller's `CI_RUNS_ON` variable (an org variable, visible to private repos only, pointing them at Tin Bee's self-hosted runner), and when that is unset too, GitHub's `ubuntu-latest`. Public repos never see the variable, so they stay on GitHub's free runners."
+        type: string
+        required: false
+        default: ""
+      label:
+        description: "The label that requests a review. Consumed as the job's first step."
+        type: string
+        default: "copilot-review"
+
+# Re-adding the label while a run is in flight replaces it. The label name is part of
+# the group so an unrelated label cannot cancel a request in progress.
+concurrency:
+  group: copilot-review-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  request:
+    # Runs for every labelled PR so the label is always consumed; whether a review is
+    # actually requested is decided per step below.
+    runs-on: ${{ inputs.runs_on || vars.CI_RUNS_ON || 'ubuntu-latest' }}
+    env:
+      REQUESTED: ${{ github.event.label.name == inputs.label }}
+      # Drafts are not ready, and Copilot declines them anyway.
+      ELIGIBLE: >-
+        ${{ github.event.label.name == inputs.label
+            && github.event.pull_request.draft == false }}
+    permissions:
+      pull-requests: write
+    steps:
+      # First, not last. A run cancelled by a re-label never reaches a trailing step,
+      # and a label still on the PR cannot be re-added -- the label is a one-shot
+      # request, and consuming it up front keeps that true.
+      - name: Consume the review label
+        if: env.REQUESTED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ inputs.label }}
+        run: gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label "$LABEL"
+
+      - name: Request a Copilot review
+        if: env.ELIGIBLE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # The [bot] SUFFIX IS REQUIRED. Without it the API answers
+          #   422 Reviews may only be requested from collaborators
+          # which reads as "Copilot cannot be requested through the API at all" and is
+          # why this looks impossible.
+          #
+          # Nothing appears in requested_reviewers afterwards: Copilot consumes the
+          # request rather than queueing it like a human reviewer, so a new review
+          # arriving is the only confirmation. Do not add a step asserting the reviewer
+          # is pending -- it would always fail.
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/requested_reviewers" \
+            -X POST -f 'reviewers[]=copilot-pull-request-reviewer[bot]' --silent
+          echo "Requested a Copilot review on #${PR}. It arrives as a review with inline"
+          echo "threads within a minute or two; there is no pending-reviewer state to watch."

@@ -1,0 +1,42 @@
+{
+  "_comment": [
+    "Which check each reusable workflow reports, and whether it is safe to require.",
+    "",
+    "A repo that calls `uses: tinbee/ci-workflows/.github/workflows/<file>@v1` from a job",
+    "with id `<caller>` reports one check per inner job, named '<caller> / <job>'. A tool",
+    "that reads a repo's workflows can therefore work out its required-check list from",
+    "this file alone, without guessing from the repo's language.",
+    "",
+    "`gate` is true only for a workflow that reports on EVERY pull request. Requiring",
+    "anything else blocks merges forever: the review workflows run on a label, the deploy",
+    "workflows on push to main, and a required check that never reports is not red, it is",
+    "simply absent.",
+    "",
+    "selftest.sh fails if this file and .github/workflows disagree -- a workflow missing",
+    "here, an entry for a file that is gone, or a job name that was renamed. Renaming an",
+    "inner job is a breaking change for every consumer's ruleset; that test is what makes",
+    "it loud.",
+    "",
+    "`expects` says which repos OUGHT to call a workflow, so a tool can point at one that",
+    "does not: `file` is a path at the repo root, `language` a name as GitHub's languages",
+    "API reports it. node-pnpm-ci keys on the lockfile, not on JavaScript, because a",
+    "static site has JavaScript and nothing to build; go-ci keys on the language, not on",
+    "go.mod, because the module is often in a subdirectory. Only a gate workflow may carry",
+    "it -- nothing else is something a repo is wrong to lack for its stack. `always: true`",
+    "is the third form: every repo ought to call it, whatever its stack. That one is for",
+    "the review, which runs on a label and so is called from a workflow that is not a gate.",
+    "",
+    "No repo names belong in this file. This repository is public."
+  ],
+  "workflows": {
+    "node-pnpm-ci.yml": { "jobs": ["CI"], "gate": true, "expects": { "file": "pnpm-lock.yaml" } },
+    "go-ci.yml": { "jobs": ["CI"], "gate": true, "expects": { "language": "Go" } },
+    "go-toolchain-bump.yml": { "jobs": ["bump"], "gate": false },
+    "pr-scope-guard.yml": { "jobs": ["pr-scope-guard"], "gate": true },
+    "db-migration-callout.yml": { "jobs": ["callout"], "gate": false },
+    "claude-review.yml": { "jobs": ["request", "review", "publish"], "gate": false, "expects": { "always": true } },
+    "copilot-review.yml": { "jobs": ["request"], "gate": false },
+    "deploy-gh-pages.yml": { "jobs": ["build", "deploy"], "gate": false },
+    "deploy-s3-cloudfront.yml": { "jobs": ["build", "deploy"], "gate": false }
+  }
+}

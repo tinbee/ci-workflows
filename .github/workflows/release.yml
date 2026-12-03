@@ -1,0 +1,91 @@
+name: Release
+
+# A successful lint run for a push to main makes that exact commit eligible for promotion.
+#
+# Tags matching v* are protected (the protect-release-tags ruleset), and this repo's own token
+# cannot move them, on purpose: a pull request's workflows run with that token too, and v1 is
+# what every consumer runs. This job pushes the tags over SSH with the release deploy key, the
+# ruleset's one bypass besides admins, which is a secret of the `release` environment; only
+# main may deploy to that environment, so no pull request's workflow can read the key. The
+# environment also has a required reviewer: each release waits, after the merge, for one
+# approval in the run's page, so a merge is a proposed release and the approval is the release.
+on:
+  workflow_run:
+    workflows: [lint]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Release
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Tag the release and move v1
+        env:
+          RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_DEPLOY_KEY" ]; then
+            echo "::error::RELEASE_DEPLOY_KEY is not set in the release environment"
+            exit 1
+          fi
+
+          key="$(mktemp)"
+          known="$(mktemp)"
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$RELEASE_DEPLOY_KEY" > "$key"
+          chmod 600 "$key"
+          # github.com's published ed25519 host key, not one learned on the way.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$known"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes"
+          remote="git@github.com:${GITHUB_REPOSITORY}.git"
+
+          # Refresh after approval. An old rerun must never undo a newer promotion.
+          git fetch --force "$remote" refs/heads/main:refs/remotes/release/main 'refs/tags/v1*:refs/tags/v1*'
+          head=$(git rev-parse HEAD)
+          current=$(git rev-parse --verify refs/tags/v1 2>/dev/null || true)
+          if [ "$head" != "$(git rev-parse refs/remotes/release/main)" ]; then
+            echo '::notice::A newer main commit superseded this release candidate.'
+            exit 0
+          fi
+
+          tags=$(git tag -l 'v1.*.*' --sort=-v:refname)
+          latest=$(grep -m1 -E '^v1\.[0-9]+\.[0-9]+$' <<< "$tags" || true)
+          here=$(git tag --points-at "$head" --sort=-v:refname)
+          next=$(grep -m1 -E '^v1\.[0-9]+\.[0-9]+$' <<< "$here" || true)
+          if [ -z "$next" ]; then
+            [[ "${latest:-v1.0.0}" =~ ^v1\.([0-9]+)\.([0-9]+)$ ]]
+            minor="${BASH_REMATCH[1]}"
+            patch="${BASH_REMATCH[2]}"
+            subject=$(git log -1 --format=%s "$head")
+            if [[ "$subject" =~ ^feat(\(.*\))?!?: ]]; then
+              next="v1.$((minor + 1)).0"
+            else
+              next="v1.${minor}.$((patch + 1))"
+            fi
+            git tag "$next" "$head"
+          fi
+
+          git push --atomic --force-with-lease="refs/tags/v1:$current" "$remote" \
+            "refs/tags/$next:refs/tags/$next" "$head:refs/tags/v1"
+          echo "::notice::released $next; v1 is now $head"

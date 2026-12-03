@@ -1,0 +1,431 @@
+name: Deploy to S3 + CloudFront (reusable)
+
+# Reusable workflow for "deploy a static site to AWS S3 + CloudFront."
+# Defaults are SPA-first (Vite/Astro/Next-style hashed assets) — see
+# `cache_control_overrides` and `invalidation_paths` defaults below.
+# Legacy static-site consumers (root-served *.html, *.ics, etc.) should
+# explicitly pass empty cache overrides and `invalidation_paths: "/*"`.
+# Several apps can share one bucket, each deploying to its own
+# `destination_prefix`.
+#
+# Consumer repos call this with:
+#   uses: tinbee/ci-workflows/.github/workflows/deploy-s3-cloudfront.yml@v1
+# See README.md for the full caller shape and migration examples.
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runner label the jobs run on; empty (the default) means GitHub's `ubuntu-latest`. Deliberately NOT the org's `CI_RUNS_ON`: a deploy holds cloud credentials (OIDC) and costs few minutes, so it stays on GitHub's machines unless a caller opts in."
+        type: string
+        required: false
+        default: ""
+      node_version:
+        description: "Node version passed to actions/setup-node."
+        type: string
+        default: "24"
+      build_command:
+        description: "Optional pre-deploy script. Multi-line bash allowed. Runs in a build job with no AWS OIDC permission."
+        type: string
+        default: ""
+      source_dir:
+        description: "Repository-relative directory containing only public site files. Defaults to dist/ (Vite/SSG convention)."
+        type: string
+        default: "dist/"
+      sync_excludes:
+        description: "Newline-separated list of S3 sync --exclude patterns."
+        type: string
+        default: ""
+      destination_prefix:
+        description: "Key prefix inside the bucket to deploy under, with no leading or trailing slash (e.g. `portal`). Use a disjoint prefix and scope IAM to it when apps share a bucket. Empty (the default) deploys to the bucket root. Previous objects are retained for rollback."
+        type: string
+        default: ""
+      content_type_fixups:
+        description: 'JSON array of Content-Type overrides, re-uploaded after the sync (which guesses by extension — extensionless files get binary/octet-stream). Each entry is either {"ext":...} matching top-level files by extension, or {"path":...} naming one file by its path relative to source_dir (for nested/extensionless files like .well-known/apple-app-site-association). Example: [{"ext":".ics","content_type":"text/calendar; charset=utf-8","cache_control":"public, max-age=3600"},{"path":".well-known/apple-app-site-association","content_type":"application/json"}]'
+        type: string
+        default: ""
+      invalidation_paths:
+        description: "Space-separated CloudFront invalidation paths. Empty (the default) means the SPA pattern for where this deploy lands (hashed assets never need invalidating): `/ /index.html`, or `/<destination_prefix>/index.html` when a prefix is set. Legacy static sites with root-served HTML/other files should pass `/*` to invalidate everything."
+        type: string
+        default: ""
+      cache_control_overrides:
+        description: 'JSON array of per-path-pattern Cache-Control overrides, applied as separate `aws s3 sync` passes before the default sync. Each entry: {"path_pattern":"assets/*","cache_control":"public, max-age=31536000, immutable"}. Default targets Vite/SPA hashed `assets/*` directory. Pass empty string to disable multi-pass sync entirely.'
+        type: string
+        default: '[{"path_pattern":"assets/*","cache_control":"public, max-age=31536000, immutable"}]'
+      default_cache_control:
+        description: "Cache-Control header for files NOT matched by any cache_control_overrides entry. Default is SPA-friendly (force revalidation on every request). Pass empty string to omit the header entirely (S3 default behavior — no Cache-Control sent)."
+        type: string
+        default: "public, max-age=0, must-revalidate"
+      env_json:
+        description: 'JSON object of env vars exported to subsequent build steps via $GITHUB_ENV. Use for build-time config (e.g. VITE_*, NEXT_PUBLIC_*). Example: {"VITE_API_URL":"https://api.example.com","VITE_SITE_ID":"abc123"}.'
+        type: string
+        default: "{}"
+      aws_region:
+        description: "AWS region (e.g. us-east-1). MUST come from vars/literal — secrets context is forbidden in `with:`."
+        type: string
+        required: true
+      setup_pnpm:
+        description: "Whether to set up pnpm + cache: pnpm. Disable for consumers without a package.json or packageManager field (e.g. pre-SSG static sites that only run bare node scripts)."
+        type: boolean
+        default: true
+    secrets:
+      role_to_assume:
+        description: "IAM role ARN to assume via OIDC."
+        required: true
+      s3_bucket:
+        description: "Target S3 bucket name (no s3:// prefix)."
+        required: true
+      cloudfront_distribution:
+        description: "CloudFront distribution ID."
+        required: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # v6 = Node 24 native runtime + pnpm v11 support. Earlier v4 ran
+        # on Node 20 and required FORCE_JAVASCRIPT_ACTIONS_TO_NODE24 at
+        # workflow level — no longer needed with v6.
+        if: inputs.setup_pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      # Two setup-node steps gated on `setup_pnpm` because the `cache:`
+      # input doesn't accept a dynamic empty-string fallback — only one
+      # of npm/pnpm/yarn or the input must be omitted entirely.
+      - name: Setup Node (with pnpm cache)
+        if: inputs.setup_pnpm
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: pnpm
+
+      - name: Setup Node (no cache)
+        if: ${{ !inputs.setup_pnpm }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Set env from env_json input
+        if: inputs.env_json != '{}' && inputs.env_json != ''
+        shell: bash
+        env:
+          ENV_JSON: ${{ inputs.env_json }}
+        run: |
+          set -euo pipefail
+          # Export each key/value from the JSON object into $GITHUB_ENV
+          # so subsequent steps (including Build) see them as plain env.
+          vars=$(jq -er '
+            if type != "object" or any(to_entries[];
+              (.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or
+              (.value | tostring | test("[\\r\\n\\u0000]")))
+            then error("env_json needs one-line environment values")
+            else to_entries | map("\(.key)=\(.value)") | join("\n") end
+          ' <<< "$ENV_JSON")
+          printf '%s\n' "$vars" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: inputs.build_command != ''
+        shell: bash
+        run: ${{ inputs.build_command }}
+
+      - name: Validate and stage site files
+        id: site
+        env:
+          SOURCE: ${{ inputs.source_dir }}
+          EXCLUDES: ${{ inputs.sync_excludes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import fnmatch
+          import os
+          from pathlib import Path
+          import shutil
+          import stat
+          import tempfile
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          relative = Path(os.environ["SOURCE"])
+          source = workspace / relative
+          if (not os.environ["SOURCE"] or relative.is_absolute() or ".." in relative.parts
+                  or source.resolve() != source or not source.is_dir()):
+              raise SystemExit("source_dir must be a directory inside the checkout with no symlink components")
+
+          excludes = [line.strip() for line in os.environ["EXCLUDES"].splitlines() if line.strip()]
+          output = Path(tempfile.mkdtemp(prefix="site-", dir=os.environ["RUNNER_TEMP"]))
+          excluded_dirs = {".git", ".github", ".aws", ".claude", ".codex"}
+          size = 0
+          for entry in source.rglob("*"):
+              key = entry.relative_to(source)
+              if (excluded_dirs.intersection(key.parts)
+                      or any(part == ".env" or part.startswith(".env.") for part in key.parts)
+                      or any(fnmatch.fnmatchcase(key.as_posix(), pattern) for pattern in excludes)):
+                  continue
+              mode = entry.lstat().st_mode
+              if stat.S_ISDIR(mode):
+                  continue
+              if not stat.S_ISREG(mode):
+                  raise SystemExit(f"Only regular site files can be uploaded: {key}")
+              destination = output / key
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(entry, destination)
+              size += 1
+          if size == 0:
+              raise SystemExit("No deployable files remain after validation and exclusions")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as result:
+              print(f"path={output}", f"name={output.name}", sep="\n", file=result)
+          PYTHON
+
+      - name: Upload deployable site
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.site.outputs.name }}
+          path: ${{ steps.site.outputs.path }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy:
+    needs: build
+    runs-on: ${{ inputs.runs_on || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+    steps:
+      - name: Validate required inputs and secrets
+        # Fail fast with a clear, named error when a required value is
+        # empty. `required: true` on a workflow_call input/secret only
+        # checks that the caller PASSED it — NOT that it is non-empty. An
+        # unset repo variable (e.g. a missing vars.AWS_REGION) or unset
+        # secret resolves to "" and would otherwise slip through to a
+        # cryptic failure deep inside the AWS steps. This step makes the
+        # reusable workflow the source of correctness rather than trusting
+        # each consumer to be configured right.
+        shell: bash
+        env:
+          AWS_REGION_IN: ${{ inputs.aws_region }}
+          ROLE_TO_ASSUME: ${{ secrets.role_to_assume }}
+          S3_BUCKET: ${{ secrets.s3_bucket }}
+          CLOUDFRONT_DISTRIBUTION: ${{ secrets.cloudfront_distribution }}
+          DEST_PREFIX: ${{ inputs.destination_prefix }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          missing=0
+
+          if ! [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::The build did not return a deployable artifact ID.'
+            missing=1
+          fi
+
+          # The prefix becomes part of an S3 key. Require plain segments, no
+          # leading or trailing slash, no `.` or `..`. A stray slash would sync
+          # to `s3://bucket//...`, a different key from the one the CDN reads.
+          if [ -n "${DEST_PREFIX}" ]; then
+            if ! [[ "${DEST_PREFIX}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+              echo "::error::Input 'destination_prefix' must be path segments of letters, digits, '.', '_' or '-', separated by '/', with no leading or trailing slash. Got: ${DEST_PREFIX}"
+              missing=1
+            fi
+            case "/${DEST_PREFIX}/" in
+              */./* | */../*)
+                echo "::error::Input 'destination_prefix' must not contain a '.' or '..' segment. Got: ${DEST_PREFIX}"
+                missing=1
+                ;;
+            esac
+          fi
+
+          if [ -z "${AWS_REGION_IN}" ]; then
+            echo "::error::Input 'aws_region' is empty. Callers read it from the AWS_REGION repo variable (vars.AWS_REGION) — set that variable on the calling repo, usually via its Terraform module. A missing repo variable resolves to an empty string, which 'required: true' does not catch."
+            missing=1
+          fi
+          if [ -z "${ROLE_TO_ASSUME}" ]; then
+            echo "::error::Secret 'role_to_assume' is empty. Set the repo secret the caller maps into it (commonly AWS_CLOUDFRONT_ROLE_TO_ASSUME)."
+            missing=1
+          fi
+          if [ -z "${S3_BUCKET}" ]; then
+            echo "::error::Secret 's3_bucket' is empty. Set the repo secret the caller maps into it (commonly AWS_S3_BUCKET)."
+            missing=1
+          fi
+          if [ -z "${CLOUDFRONT_DISTRIBUTION}" ]; then
+            echo "::error::Secret 'cloudfront_distribution' is empty. Set the repo secret the caller maps into it (commonly AWS_CLOUDFRONT_DISTRIBUTION_ID)."
+            missing=1
+          fi
+
+          if [ "${missing}" -ne 0 ]; then
+            echo "::error::Aborting before any AWS calls — one or more required inputs/secrets are empty (see annotations above)."
+            exit 1
+          fi
+          echo "All required inputs and secrets are present."
+
+      - name: Download site from this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/deployment-site
+          merge-multiple: true
+
+      - name: Validate deployment inputs and artifact
+        env:
+          SOURCE: ${{ runner.temp }}/deployment-site
+          FIXUPS: ${{ inputs.content_type_fixups }}
+          OVERRIDES: ${{ inputs.cache_control_overrides }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -d "$SOURCE" ] && [ -n "$(find "$SOURCE" -type f -print -quit)" ] \
+            && [ -z "$(find "$SOURCE" ! -type d ! -type f -print -quit)" ] \
+            || { echo '::error::Deployment artifact is missing, empty or contains special files.'; exit 1; }
+          jq -e '
+            type == "array" and all(.[]; (.path_pattern | type == "string" and length > 0)
+              and (.cache_control | type == "string" and length > 0))
+          ' <<< "${OVERRIDES:-[]}" >/dev/null
+          jq -e '
+            type == "array" and all(.[];
+              ((has("ext") and (.ext | type == "string" and test("^\\.[A-Za-z0-9_-]+$")) and (has("path") | not))
+               or (has("path") and (.path | type == "string" and length > 0 and (test("[\\r\\n\\u0000]") | not))
+                   and (has("ext") | not)))
+              and (.content_type | type == "string" and length > 0)
+              and ((.cache_control // "") | type == "string"))
+          ' <<< "${FIXUPS:-[]}" >/dev/null
+          paths=$(jq -r '.[] | .path // empty' <<< "${FIXUPS:-[]}")
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "/$path/" in */../*|*/./*|//*|*//*)
+              echo '::error::A Content-Type fixup must name a relative path inside the artifact.'
+              exit 1 ;;
+            esac
+            [ -f "$SOURCE/$path" ] || { echo "::error::Content-Type fixup file missing: $path"; exit 1; }
+          done <<< "$paths"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6
+        with:
+          role-to-assume: ${{ secrets.role_to_assume }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Sync to S3 (multi-pass with cache-control overrides)
+        shell: bash
+        env:
+          BUCKET: ${{ secrets.s3_bucket }}
+          SOURCE: ${{ runner.temp }}/deployment-site
+          OVERRIDES: ${{ inputs.cache_control_overrides }}
+          DEFAULT_CC: ${{ inputs.default_cache_control }}
+          DEST_PREFIX: ${{ inputs.destination_prefix }}
+        run: |
+          set -euo pipefail
+
+          dest="s3://${BUCKET}/${DEST_PREFIX:+${DEST_PREFIX}/}"
+
+          # Publish immutable assets first. Keep older assets for cached pages and rollback.
+          override_excludes=()
+          if [ -n "$OVERRIDES" ] && [ "$OVERRIDES" != "[]" ]; then
+            count=$(echo "$OVERRIDES" | jq 'length')
+            for i in $(seq 0 $((count - 1))); do
+              pattern=$(echo "$OVERRIDES" | jq -r ".[$i].path_pattern")
+              cc=$(echo "$OVERRIDES" | jq -r ".[$i].cache_control")
+              echo "Override pass: pattern=$pattern cache_control=$cc"
+              aws s3 sync "$SOURCE" "$dest" --no-follow-symlinks \
+                --exclude "*" \
+                --include "$pattern" \
+                --cache-control "$cc"
+              override_excludes+=(--exclude "$pattern")
+            done
+          fi
+
+          # Final default-cache pass: everything not matched by an override.
+          cc_flag=()
+          if [ -n "$DEFAULT_CC" ]; then
+            cc_flag=(--cache-control "$DEFAULT_CC")
+          fi
+          echo "Default pass: cache_control=${DEFAULT_CC:-<none>}"
+          aws s3 sync "$SOURCE" "$dest" --no-follow-symlinks \
+            "${override_excludes[@]}" \
+            "${cc_flag[@]}"
+
+      - name: Apply Content-Type fixups
+        if: inputs.content_type_fixups != ''
+        shell: bash
+        env:
+          BUCKET: ${{ secrets.s3_bucket }}
+          SOURCE: ${{ runner.temp }}/deployment-site
+          FIXUPS: ${{ inputs.content_type_fixups }}
+          DEST_PREFIX: ${{ inputs.destination_prefix }}
+        run: |
+          set -euo pipefail
+          dest="s3://${BUCKET}/${DEST_PREFIX:+${DEST_PREFIX}/}"
+          count=$(echo "$FIXUPS" | jq 'length')
+          for i in $(seq 0 $((count - 1))); do
+            ext=$(echo "$FIXUPS" | jq -r ".[$i].ext // empty")
+            fpath=$(echo "$FIXUPS" | jq -r ".[$i].path // empty")
+            ctype=$(echo "$FIXUPS" | jq -r ".[$i].content_type")
+            ccontrol=$(echo "$FIXUPS" | jq -r ".[$i].cache_control // empty")
+            extra=()
+            if [ -n "$ccontrol" ]; then
+              extra+=(--cache-control "$ccontrol")
+            fi
+            if [ -n "$fpath" ]; then
+              # Explicit relative path: nested and/or extensionless files
+              # (e.g. .well-known/apple-app-site-association). The S3 key
+              # preserves the relative path, unlike the ext branch.
+              if [ ! -f "$SOURCE/$fpath" ]; then
+                echo "::error::content_type_fixups path not found in ${SOURCE}: ${fpath}"
+                exit 1
+              fi
+              aws s3 cp "$SOURCE/$fpath" "${dest}${fpath}" \
+                --no-follow-symlinks \
+                --content-type "$ctype" \
+                "${extra[@]}" \
+                --metadata-directive REPLACE
+              continue
+            fi
+            shopt -s nullglob
+            for f in "$SOURCE"/*"$ext"; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              name=$(basename "$f")
+              aws s3 cp "$f" "${dest}${name}" \
+                --no-follow-symlinks \
+                --content-type "$ctype" \
+                "${extra[@]}" \
+                --metadata-directive REPLACE
+            done
+          done
+
+      - name: Invalidate CloudFront
+        shell: bash
+        env:
+          DIST_ID: ${{ secrets.cloudfront_distribution }}
+          PATHS: ${{ inputs.invalidation_paths }}
+          DEST_PREFIX: ${{ inputs.destination_prefix }}
+        run: |
+          set -euo pipefail
+          # No paths given: the app shell of wherever this deploy landed.
+          if [ -z "$PATHS" ]; then
+            if [ -n "$DEST_PREFIX" ]; then
+              PATHS="/${DEST_PREFIX}/index.html"
+            else
+              PATHS="/ /index.html"
+            fi
+          fi
+          # shellcheck disable=SC2086  # PATHS is intentionally word-split for multiple invalidation paths
+          INV_ID=$(aws cloudfront create-invalidation \
+            --distribution-id "${DIST_ID}" \
+            --paths $PATHS \
+            --query 'Invalidation.Id' \
+            --output text)
+          echo "Created invalidation: ${INV_ID}"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${DIST_ID}" \
+            --id "${INV_ID}"
+          echo "Invalidation complete."
