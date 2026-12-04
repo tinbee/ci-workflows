@@ -324,7 +324,7 @@ jobs:
           vars=$(jq -er '
             if type != "object" or any(to_entries[];
               (.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or
-              (.value | tostring | test("[\\r\\n\\u0000]")))
+              (.value | tostring | test("[\r\n\u0000]")))
             then error("env_json needs one-line environment values")
             else to_entries | map("\(.key)=\(.value)") | join("\n") end
           ' <<< "$ENV_JSON")

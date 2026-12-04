@@ -75,21 +75,24 @@ def release(f):
     f.run(tag, RELEASE_DEPLOY_KEY="fixture")
 
 
-def site(f):
-    export_env = script("deploy-s3-cloudfront", "build", "Set env from env_json input")
-    env_file = f.root / "build-env"
+def environment_exports(f):
     build_env = {
         "VITE_API_URL": "https://api.example.invalid",
         "VITE_CLERK_PUBLISHABLE_KEY": "pk_test_public0",
     }
-    f.run(export_env, ENV_JSON=json.dumps(build_env), GITHUB_ENV=str(env_file))
     expected = "".join(f"{key}={value}\n" for key, value in build_env.items())
-    assert env_file.read_text() == expected
-    for control in ("\r", "\n", "\0"):
-        invalid = json.dumps({"VITE_API_URL": f"before{control}after"})
-        f.run(export_env, ENV_JSON=invalid, GITHUB_ENV=str(env_file), status=5)
+    for workflow, job in [("deploy-s3-cloudfront", "build"), ("go-ci", "CI")]:
+        export_env = script(workflow, job, "Set env from env_json input")
+        env_file = f.root / f"{workflow}-env"
+        f.run(export_env, ENV_JSON=json.dumps(build_env), GITHUB_ENV=str(env_file))
         assert env_file.read_text() == expected
+        for control in ("\r", "\n", "\0"):
+            invalid = json.dumps({"VITE_API_URL": f"before{control}after"})
+            f.run(export_env, ENV_JSON=invalid, GITHUB_ENV=str(env_file), status=5)
+            assert env_file.read_text() == expected
 
+
+def site(f):
     stage = script("deploy-s3-cloudfront", "build", "Validate and stage site files")
     env = {"SOURCE": "dist", "GITHUB_WORKSPACE": str(f.root), "EXCLUDES": "private/*"}
     dist = f.root / "dist"
@@ -185,7 +188,7 @@ def review(f):
 
 
 if __name__ == "__main__":
-    for check in [release, site, migration, bump, generated, review]:
+    for check in [release, environment_exports, site, migration, bump, generated, review]:
         with tempfile.TemporaryDirectory(prefix="workflows-selftest-") as directory:
             check(Fixture(directory))
         print(f"{check.__name__}: passed")
