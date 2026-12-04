@@ -46,7 +46,7 @@ on:
         type: string
         default: "dist"
       env_json:
-        description: 'JSON object of env vars exported to the build via $GITHUB_ENV. Example: {"VITE_API_URL":"https://api.example.com"}.'
+        description: 'JSON object of one-line env vars exported to the build via $GITHUB_ENV. Example: {"VITE_API_URL":"https://api.example.com"}.'
         type: string
         default: "{}"
 
@@ -86,7 +86,14 @@ jobs:
           ENV_JSON: ${{ inputs.env_json }}
         run: |
           set -euo pipefail
-          echo "$ENV_JSON" | jq -r 'to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
+          vars=$(jq -er '
+            if type != "object" or any(to_entries[];
+              (.key | test("\\A[A-Za-z_][A-Za-z0-9_]*\\z") | not) or
+              (.value | tostring | test("[\r\n\u0000]")))
+            then error("env_json needs one-line environment values")
+            else to_entries | map("\(.key)=\(.value)") | join("\n") end
+          ' <<< "$ENV_JSON")
+          printf '%s\n' "$vars" >> "$GITHUB_ENV"
 
       - name: Build
         shell: bash

@@ -79,16 +79,32 @@ def environment_exports(f):
     build_env = {
         "VITE_API_URL": "https://api.example.invalid",
         "VITE_CLERK_PUBLISHABLE_KEY": "pk_test_public0",
+        "BUILD_LABEL": "release=build-0",
+        "BUILD_RETRIES": 0,
+        "EMPTY_VALUE": "",
     }
     expected = "".join(f"{key}={value}\n" for key, value in build_env.items())
-    for workflow, job in [("deploy-s3-cloudfront", "build"), ("go-ci", "CI")]:
+    jobs = [
+        ("deploy-s3-cloudfront", "build"),
+        ("go-ci", "CI"),
+        ("node-pnpm-ci", "ci"),
+        ("deploy-gh-pages", "build"),
+    ]
+    invalid_inputs = [
+        {**build_env, "INVALID": f"before{control}after"}
+        for control in ("\r", "\n", "\0")
+    ] + [
+        {**build_env, "BAD-NAME": "value"},
+        {**build_env, "TRAILING_NEWLINE\n": "value"},
+        ["value"],
+    ]
+    for workflow, job in jobs:
         export_env = script(workflow, job, "Set env from env_json input")
         env_file = f.root / f"{workflow}-env"
-        f.run(export_env, ENV_JSON=json.dumps(build_env), GITHUB_ENV=str(env_file))
+        f.run(export_env, ENV_JSON=json.dumps(build_env, indent=2), GITHUB_ENV=str(env_file))
         assert env_file.read_text() == expected
-        for control in ("\r", "\n", "\0"):
-            invalid = json.dumps({"VITE_API_URL": f"before{control}after"})
-            f.run(export_env, ENV_JSON=invalid, GITHUB_ENV=str(env_file), status=5)
+        for invalid in invalid_inputs:
+            f.run(export_env, ENV_JSON=json.dumps(invalid), GITHUB_ENV=str(env_file), status=5)
             assert env_file.read_text() == expected
 
 

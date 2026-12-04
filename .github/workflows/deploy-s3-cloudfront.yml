@@ -127,7 +127,7 @@ jobs:
           # so subsequent steps (including Build) see them as plain env.
           vars=$(jq -er '
             if type != "object" or any(to_entries[];
-              (.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or
+              (.key | test("\\A[A-Za-z_][A-Za-z0-9_]*\\z") | not) or
               (.value | tostring | test("[\r\n\u0000]")))
             then error("env_json needs one-line environment values")
             else to_entries | map("\(.key)=\(.value)") | join("\n") end

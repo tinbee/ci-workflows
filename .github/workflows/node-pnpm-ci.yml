@@ -70,7 +70,7 @@ on:
         type: number
         default: 14
       env_json:
-        description: 'JSON object of env vars exported to all subsequent steps via $GITHUB_ENV. Example: {"DATABASE_URL":"postgresql://ci:ci@localhost:5432/ci","VITE_API_URL":"https://ci.example"}. Use for CI-only placeholder values.'
+        description: 'JSON object of one-line env vars exported to all subsequent steps via $GITHUB_ENV. Example: {"DATABASE_URL":"postgresql://ci:ci@localhost:5432/ci","VITE_API_URL":"https://ci.example"}. Use for CI-only placeholder values.'
         type: string
         default: "{}"
       timeout_minutes:
@@ -120,9 +120,14 @@ jobs:
           ENV_JSON: ${{ inputs.env_json }}
         run: |
           set -euo pipefail
-          # Export each key/value from the JSON object into $GITHUB_ENV
-          # so subsequent steps see them as plain environment variables.
-          echo "$ENV_JSON" | jq -r 'to_entries[] | "\(.key)=\(.value)"' >> "$GITHUB_ENV"
+          vars=$(jq -er '
+            if type != "object" or any(to_entries[];
+              (.key | test("\\A[A-Za-z_][A-Za-z0-9_]*\\z") | not) or
+              (.value | tostring | test("[\r\n\u0000]")))
+            then error("env_json needs one-line environment values")
+            else to_entries | map("\(.key)=\(.value)") | join("\n") end
+          ' <<< "$ENV_JSON")
+          printf '%s\n' "$vars" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
