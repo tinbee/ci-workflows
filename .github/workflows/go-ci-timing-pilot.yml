@@ -28,8 +28,12 @@ jobs:
       govulncheck: false
       test_command: |
         echo 'Pilot custom command'
+        sleep 120 &
+        echo "$!" > "$RUNNER_TEMP/timing-pilot-child.pid"
         go test -json -race ./...
       post_command: |
+        pid=$(cat "$RUNNER_TEMP/timing-pilot-child.pid")
+        kill "$pid"
         grep -F 'Time to first Go test event:' "$RUNNER_TEMP/go-ci-tests.md"
         grep -F 'example.invalid/timing-pilot • TestSlow' "$RUNNER_TEMP/go-ci-tests.md"
 
@@ -45,6 +49,9 @@ jobs:
     needs: [standard, custom, expected-failure]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
     env:
       STANDARD: ${{ needs.standard.result }}
       CUSTOM: ${{ needs.custom.result }}
@@ -54,3 +61,18 @@ jobs:
         run: |
           printf 'Standard: %s\nCustom: %s\nIntentional failure: %s\n' "$STANDARD" "$CUSTOM" "$EXPECTED_FAILURE"
           [[ "$STANDARD" == success && "$CUSTOM" == success && "$EXPECTED_FAILURE" == failure ]]
+      - name: Verify the failed test and its summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          jobs_path="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          job_id=$(gh api "$jobs_path" --jq '
+            .jobs[] | select(.name == "expected-failure / CI")
+            | select(any(.steps[]; .name == "Test" and .conclusion == "failure"))
+            | select(any(.steps[]; .name == "Summarize Go CI timing" and .conclusion == "success"))
+            | .id
+          ')
+          test -n "$job_id"
+          log=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs")
+          grep -E 'pilot_test\.go:[0-9]+: intentional pilot failure reached Go CI logs' <<< "$log"
