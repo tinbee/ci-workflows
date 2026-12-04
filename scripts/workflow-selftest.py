@@ -236,6 +236,8 @@ def go_ci_timing(f):
     finally:
         f.run('if [ -f background.pid ]; then kill "$(cat background.pid)" 2>/dev/null || :; fi')
 
+    assert f.run(test, GO_CI_TEST_COMMAND="printf '%070000d' 0") == "0" * 70_000
+
     # A reporter failure can't change the exit status of a passing command.
     (f.root / "go-ci-tests.py").write_text("raise SystemExit(9)\n")
     assert f.run(test, GO_CI_TEST_COMMAND="echo still logged") == "still logged\n"
