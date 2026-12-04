@@ -43,10 +43,10 @@ class Fixture:
         file.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body)
         file.chmod(0o755)
 
-    def run(self, command, *, status=0, **env):
+    def run(self, command, *, status=0, timeout=None, **env):
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", command], cwd=self.root,
-            env=self.env | env, text=True, capture_output=True,
+            env=self.env | env, text=True, capture_output=True, timeout=timeout,
         )
         if result.returncode != status:
             raise AssertionError(f"Expected exit {status}, got {result.returncode}\n{result.stdout}{result.stderr}")
@@ -227,6 +227,14 @@ def go_ci_timing(f):
     report = (f.root / "go-ci-tests.md").read_text()
     assert "<code>example.invalid/plain</code> | 1.234s" in report
     assert "TestSlow/a&#124;b</code> | 2.500s" in report
+
+    # A child that inherits stdout can outlive the test command without holding
+    # up the reporter or keeping the job open.
+    try:
+        command = 'sleep 15 & echo "$!" > background.pid\necho finished'
+        assert f.run(test, GO_CI_TEST_COMMAND=command, timeout=5) == "finished\n"
+    finally:
+        f.run('if [ -f background.pid ]; then kill "$(cat background.pid)" 2>/dev/null || :; fi')
 
     # A reporter failure can't change the exit status of a passing command.
     (f.root / "go-ci-tests.py").write_text("raise SystemExit(9)\n")
