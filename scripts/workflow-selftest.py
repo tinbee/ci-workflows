@@ -43,10 +43,10 @@ class Fixture:
         file.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body)
         file.chmod(0o755)
 
-    def run(self, command, *, status=0, **env):
+    def run(self, command, *, status=0, timeout=None, **env):
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", command], cwd=self.root,
-            env=self.env | env, text=True, capture_output=True,
+            env=self.env | env, text=True, capture_output=True, timeout=timeout,
         )
         if result.returncode != status:
             raise AssertionError(f"Expected exit {status}, got {result.returncode}\n{result.stdout}{result.stderr}")
@@ -164,11 +164,89 @@ def bump(f):
 
 def generated(f):
     f.run('git init -q && mkdir generated && touch generated/old.go && git add . && git commit -qm initial')
+    f.run(script("go-ci", "CI", "Prepare Go CI timing"))
     verify = script("go-ci", "CI", "Generated code is current")
     verify = verify.replace("${{ inputs.generated_paths }}", "generated")
     generate = "${{ inputs.generate_command }}"
     f.run(verify.replace(generate, ":"))
     f.run(verify.replace(generate, "touch generated/new.go"), status=1)
+
+
+def go_ci_timing(f):
+    f.run(script("go-ci", "CI", "Prepare Go CI timing"))
+    test = script("go-ci", "CI", "Test")
+    summarize = script("go-ci", "CI", "Summarize Go CI timing")
+    summary = f.root / "summary.md"
+    package = "example.invalid/module"
+    detail = "assertion failed\n" + ("more failure detail\n" * 4_000)
+    events = [
+        {"Action": "run", "Package": package, "Test": "TestSlow/a|b"},
+        {"Action": "output", "Package": package, "Output": detail},
+        {"Action": "fail", "Package": package, "Test": "TestSlow/a|b", "Elapsed": 2.5},
+        {"Action": "output", "Package": package, "Output": f"FAIL\t{package}\t3.123s\n"},
+        {"Action": "fail", "Package": package, "Elapsed": 3.123},
+    ]
+    (f.root / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+    f.mock("go", '''
+      [[ "$*" == "test -json -race ./..." ]]
+      [[ "$GOFLAGS" == "-mod=vendor -count=1" ]]
+      cat events.jsonl
+      exit 7
+    ''')
+    output = f.run(test, status=7, GO_CI_TEST_COMMAND="go test -race ./...", GOFLAGS="-mod=vendor")
+    assert output == f"{detail}FAIL\t{package}\t3.123s\n"
+    summary_log = f.run(summarize, GO_CACHE_HIT="true", GO_PRIVATE_MODULES="false", GITHUB_STEP_SUMMARY=str(summary))
+    report = summary.read_text()
+    assert summary_log == report
+    assert "Go cache: hit" in report
+    assert "| Test | " in report and "s | 7 |" in report
+    assert "Time to first Go test event:" in report
+    assert f"<code>{package}</code> | 3.123s" in report
+    assert "TestSlow/a&#124;b</code> | 2.500s" in report
+    assert "assertion failed" not in report
+
+    passing = f"ok  \t{package}\t0.123s\n"
+    empty = f"?   \t{package}/empty\t[no test files]\n"
+    events = [
+        {"Action": "output", "Package": package, "Output": "detail from a passing test\n"},
+        {"Action": "output", "Package": package, "Output": passing},
+        {"Action": "pass", "Package": package, "Elapsed": 0.123},
+        {"Action": "output", "Package": f"{package}/empty", "Output": empty},
+        {"Action": "skip", "Package": f"{package}/empty"},
+    ]
+    (f.root / "passing.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+    f.mock("go", '[[ "$*" == "test -json -race -count=1 ./..." ]]\ncat passing.jsonl\n')
+    assert f.run(test, GO_CI_TEST_COMMAND="go test -race -count=1 ./...") == passing + empty
+
+    f.mock("go", '[[ "$*" == "test -race ./..." ]]\necho verbose detail\n')
+    assert f.run(test, GO_CI_TEST_COMMAND="go test -race ./...", GOFLAGS="-v") == "verbose detail\n"
+
+    # Multiline commands still stop at the original failure. Plain and structured
+    # output from a caller's command both reach the log and supply timing data.
+    command = "printf 'ok\\texample.invalid/plain\\t1.234s\\n'; cat events.jsonl\nfalse\necho unreachable"
+    output = f.run(test, status=1, GO_CI_TEST_COMMAND=command)
+    assert output == "ok\texample.invalid/plain\t1.234s\n" + (f.root / "events.jsonl").read_text()
+    report = (f.root / "go-ci-tests.md").read_text()
+    assert "<code>example.invalid/plain</code> | 1.234s" in report
+    assert "TestSlow/a&#124;b</code> | 2.500s" in report
+
+    # A child that inherits stdout can outlive the test command without holding
+    # up the reporter or keeping the job open.
+    try:
+        command = 'sleep 15 & echo "$!" > background.pid\necho finished'
+        assert f.run(test, GO_CI_TEST_COMMAND=command, timeout=5) == "finished\n"
+    finally:
+        f.run('if [ -f background.pid ]; then kill "$(cat background.pid)" 2>/dev/null || :; fi')
+
+    assert f.run(test, GO_CI_TEST_COMMAND="printf '%070000d' 0") == "0" * 70_000
+
+    # A reporter failure can't change the exit status of a passing command.
+    (f.root / "go-ci-tests.py").write_text("raise SystemExit(9)\n")
+    assert f.run(test, GO_CI_TEST_COMMAND="echo still logged") == "still logged\n"
+
+    f.mock("python3", '[[ "$1" == -c ]]\nexit 1\n')
+    f.mock("go", '[[ "$*" == "test -race ./..." ]]\necho original output\nexit 7\n')
+    assert f.run(test, status=7, GO_CI_TEST_COMMAND="go test -race ./...") == "original output\n"
 
 
 def review(f):
@@ -204,7 +282,7 @@ def review(f):
 
 
 if __name__ == "__main__":
-    for check in [release, environment_exports, site, migration, bump, generated, review]:
+    for check in [release, environment_exports, site, migration, bump, generated, go_ci_timing, review]:
         with tempfile.TemporaryDirectory(prefix="workflows-selftest-") as directory:
             check(Fixture(directory))
         print(f"{check.__name__}: passed")
