@@ -191,6 +191,95 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare Go CI timing
+        run: |
+          : > "$RUNNER_TEMP/go-ci-phases.md"
+          : > "$RUNNER_TEMP/go-ci-tests.md"
+          cat > "$RUNNER_TEMP/go-ci-timing.sh" <<'BASH'
+          time_phase() {
+            trap "finish_phase '$1' '$SECONDS'" EXIT
+          }
+          finish_phase() {
+            local status=$?
+            printf '| %s | %ss | %s |\n' "$1" "$((SECONDS - $2))" "$status" \
+              >> "$RUNNER_TEMP/go-ci-phases.md" || :
+            exit "$status"
+          }
+          BASH
+          cat > "$RUNNER_TEMP/go-ci-tests.py" <<'PYTHON'
+          import collections
+          import html
+          import json
+          import math
+          import re
+          import sys
+          import time
+
+          render = sys.argv[1] == "true"
+          package_line = re.compile(r"^(?:ok|FAIL)\s+(\S+)\s+(\d+(?:\.\d+)?)s(?:\s|$)")
+          package_status = re.compile(r"^(?:ok|\?)\s+")
+          package_output = collections.defaultdict(list)
+          packages = []
+          tests = []
+          started_at = time.monotonic()
+          first_test = None
+
+          for raw in sys.stdin.buffer:
+              line = raw.decode("utf-8", errors="replace")
+              try:
+                  event = json.loads(line) if line.startswith("{") else None
+              except (ValueError, RecursionError):
+                  event = None
+              if not render or not isinstance(event, dict):
+                  sys.stdout.buffer.write(raw)
+                  sys.stdout.buffer.flush()
+              if not isinstance(event, dict):
+                  if match := package_line.match(line):
+                      package, elapsed = match.groups()
+                      packages.append((float(elapsed), package))
+                  continue
+
+              action = event.get("Action")
+              package = event.get("Package")
+              test = event.get("Test")
+              elapsed = event.get("Elapsed")
+              output = event.get("Output")
+              if first_test is None and action == "run" and isinstance(package, str) and isinstance(test, str):
+                  first_test = time.monotonic() - started_at
+              if isinstance(package, str) and action in ("pass", "fail") and type(elapsed) in (int, float) and 0 <= elapsed < math.inf:
+                  if isinstance(test, str):
+                      tests.append((elapsed, f"{package} • {test}"))
+                  elif test is None:
+                      packages.append((elapsed, package))
+
+              if not render:
+                  continue
+              if action == "output" and isinstance(package, str) and isinstance(output, str):
+                  package_output[package].append(output)
+              elif action == "build-output" and isinstance(output, str):
+                  print(output, end="", flush=True)
+              elif isinstance(package, str) and test is None and action in ("pass", "fail", "skip"):
+                  lines = package_output.pop(package, [])
+                  if action != "fail":
+                      lines = [line for line in lines if package_status.match(line)]
+                  print("".join(lines), end="", flush=True)
+
+          # A test command can terminate before Go emits a final package event.
+          for lines in package_output.values():
+              print("".join(lines), end="", flush=True)
+
+          with open(sys.argv[2], "w", encoding="utf-8") as summary:
+              if first_test is not None:
+                  print(f"\nTime to first Go test event: {first_test:.2f}s", file=summary)
+              for label, rows in (("Slowest Go packages", packages), ("Slowest Go tests", tests)):
+                  if not rows:
+                      continue
+                  print(f"\n### {label}\n\n| Name | Elapsed |\n| --- | ---: |", file=summary)
+                  for elapsed, name in sorted(rows, reverse=True)[:10]:
+                      name = html.escape(" ".join(name.split())[:250]).replace("|", "&#124;")
+                      print(f"| <code>{name}</code> | {elapsed:.3f}s |", file=summary)
+          PYTHON
+
       # No Actions cache when goprivate is set. setup-go's cache holds the module cache
       # (the private modules' SOURCE) and the build cache compiled from it, and a cache
       # can be restored by any workflow run in the repo -- including a pull request from
@@ -332,7 +421,14 @@ jobs:
 
       - name: Pre-command
         if: inputs.pre_command != ''
-        run: ${{ inputs.pre_command }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Pre-command"
+          (
+            :
+            ${{ inputs.pre_command }}
+          )
 
       - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         if: inputs.buf
@@ -351,17 +447,29 @@ jobs:
         if: inputs.generate_command != ''
         working-directory: ${{ inputs.working_directory }}
         run: |
-          ${{ inputs.generate_command }}
-          drift=$(git status --porcelain --untracked-files=all -- ${{ inputs.generated_paths }})
-          if [ -n "$drift" ]; then
-            echo "::error::generated code is stale -- regenerate and commit"
-            exit 1
-          fi
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Generated code is current"
+          (
+            ${{ inputs.generate_command }}
+            drift=$(git status --porcelain --untracked-files=all -- ${{ inputs.generated_paths }})
+            if [ -n "$drift" ]; then
+              echo "::error::generated code is stale -- regenerate and commit"
+              exit 1
+            fi
+          )
 
       - name: Lint
         if: inputs.lint_command != ''
         working-directory: ${{ inputs.working_directory }}
-        run: ${{ inputs.lint_command }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Lint"
+          (
+            :
+            ${{ inputs.lint_command }}
+          )
 
       # v9, not v6: golangci-lint v2 is rejected outright by action v6 with "invalid
       # version string 'v2.14' ... you must update to golangci-lint-action v7". Every
@@ -379,6 +487,9 @@ jobs:
         if: inputs.gofmt_check
         working-directory: ${{ inputs.working_directory }}
         run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "gofmt"
           # The EMPTINESS of the output is the signal: gofmt -l prints the files needing
           # formatting and exits 0 either way, so `gofmt -l .` on its own never fails.
           # vendor/ is third-party code, and some of it is not gofmt-clean (aws
@@ -397,12 +508,23 @@ jobs:
       - name: go.mod and go.sum are tidy
         if: inputs.tidy_check
         working-directory: ${{ inputs.working_directory }}
-        run: go mod tidy -diff
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "go.mod and go.sum are tidy"
+          go mod tidy -diff
 
       - name: Build
         if: inputs.build_command != ''
         working-directory: ${{ inputs.working_directory }}
-        run: ${{ inputs.build_command }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Build"
+          (
+            :
+            ${{ inputs.build_command }}
+          )
 
       # setup-go's cache restores GOCACHE, and GOCACHE holds test results too. Go keys a
       # cached pass on the code and the env vars a test reads, not on anything outside
@@ -415,9 +537,36 @@ jobs:
       - name: Test
         if: inputs.test_command != ''
         working-directory: ${{ inputs.working_directory }}
+        env:
+          GO_CI_TEST_COMMAND: ${{ inputs.test_command }}
         run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Test"
           export GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1"
-          ${{ inputs.test_command }}
+          if ! command -v python3 >/dev/null; then
+            bash -e -c "$GO_CI_TEST_COMMAND"
+            exit
+          fi
+
+          render_json=false
+          case "$GOFLAGS" in
+            *-v*|*-test.v*|*-json*) ;; # Keep any format the caller requested.
+            *)
+              case "$GO_CI_TEST_COMMAND" in
+                'go test -race ./...'|'go test -race -count=1 ./...')
+                  render_json=true
+                  GO_CI_TEST_COMMAND="go test -json${GO_CI_TEST_COMMAND#go test}"
+                  ;;
+              esac
+              ;;
+          esac
+
+          # Preserve the test verdict even when the reporter fails.
+          set +e
+          bash -e -c "$GO_CI_TEST_COMMAND" 2>&1 \
+            | { python3 "$RUNNER_TEMP/go-ci-tests.py" "$render_json" "$RUNNER_TEMP/go-ci-tests.md" || cat; }
+          exit "${PIPESTATUS[0]}"
 
       - name: Known vulnerabilities in reachable code
         id: vuln
@@ -486,4 +635,38 @@ jobs:
       - name: Post-command
         if: inputs.post_command != ''
         working-directory: ${{ inputs.working_directory }}
-        run: ${{ inputs.post_command }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/go-ci-timing.sh"
+          time_phase "Post-command"
+          (
+            :
+            ${{ inputs.post_command }}
+          )
+
+      - name: Summarize Go CI timing
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GO_CACHE_HIT: ${{ steps.go.outputs.cache-hit }}
+          GO_PRIVATE_MODULES: ${{ inputs.goprivate != '' }}
+        run: |
+          if [ "$GO_PRIVATE_MODULES" = true ]; then
+            cache=disabled
+          elif [ "$GO_CACHE_HIT" = true ]; then
+            cache=hit
+          elif [ "$GO_CACHE_HIT" = false ]; then
+            cache=miss
+          else
+            cache=unreported
+          fi
+          {
+            printf '## Go CI timing\n\nGo cache: %s\n' "$cache"
+            if [ -s "$RUNNER_TEMP/go-ci-phases.md" ]; then
+              printf '\n| Workflow command | Elapsed | Exit code |\n| --- | ---: | ---: |\n'
+              cat "$RUNNER_TEMP/go-ci-phases.md"
+            fi
+            if [ -f "$RUNNER_TEMP/go-ci-tests.md" ]; then
+              cat "$RUNNER_TEMP/go-ci-tests.md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
