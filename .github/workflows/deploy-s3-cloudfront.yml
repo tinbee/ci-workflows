@@ -128,7 +128,7 @@ jobs:
           vars=$(jq -er '
             if type != "object" or any(to_entries[];
               (.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) or
-              (.value | tostring | test("[\\r\\n\\u0000]")))
+              (.value | tostring | test("[\r\n\u0000]")))
             then error("env_json needs one-line environment values")
             else to_entries | map("\(.key)=\(.value)") | join("\n") end
           ' <<< "$ENV_JSON")
@@ -284,9 +284,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [ -d "$SOURCE" ] && [ -n "$(find "$SOURCE" -type f -print -quit)" ] \
-            && [ -z "$(find "$SOURCE" ! -type d ! -type f -print -quit)" ] \
-            || { echo '::error::Deployment artifact is missing, empty or contains special files.'; exit 1; }
+          if [ ! -d "$SOURCE" ] || [ -z "$(find "$SOURCE" -type f -print -quit)" ] \
+            || [ -n "$(find "$SOURCE" ! -type d ! -type f -print -quit)" ]; then
+            echo '::error::Deployment artifact is missing, empty or contains special files.'
+            exit 1
+          fi
           jq -e '
             type == "array" and all(.[]; (.path_pattern | type == "string" and length > 0)
               and (.cache_control | type == "string" and length > 0))
@@ -294,7 +296,7 @@ jobs:
           jq -e '
             type == "array" and all(.[];
               ((has("ext") and (.ext | type == "string" and test("^\\.[A-Za-z0-9_-]+$")) and (has("path") | not))
-               or (has("path") and (.path | type == "string" and length > 0 and (test("[\\r\\n\\u0000]") | not))
+               or (has("path") and (.path | type == "string" and length > 0 and (test("[\r\n\u0000]") | not))
                    and (has("ext") | not)))
               and (.content_type | type == "string" and length > 0)
               and ((.cache_control // "") | type == "string"))
@@ -392,7 +394,9 @@ jobs:
             fi
             shopt -s nullglob
             for f in "$SOURCE"/*"$ext"; do
-              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              if [ ! -f "$f" ] || [ -L "$f" ]; then
+                continue
+              fi
               name=$(basename "$f")
               aws s3 cp "$f" "${dest}${name}" \
                 --no-follow-symlinks \

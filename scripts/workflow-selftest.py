@@ -76,6 +76,20 @@ def release(f):
 
 
 def site(f):
+    export_env = script("deploy-s3-cloudfront", "build", "Set env from env_json input")
+    env_file = f.root / "build-env"
+    build_env = {
+        "VITE_API_URL": "https://api.example.invalid",
+        "VITE_CLERK_PUBLISHABLE_KEY": "pk_test_public0",
+    }
+    f.run(export_env, ENV_JSON=json.dumps(build_env), GITHUB_ENV=str(env_file))
+    expected = "".join(f"{key}={value}\n" for key, value in build_env.items())
+    assert env_file.read_text() == expected
+    for control in ("\r", "\n", "\0"):
+        invalid = json.dumps({"VITE_API_URL": f"before{control}after"})
+        f.run(export_env, ENV_JSON=invalid, GITHUB_ENV=str(env_file), status=5)
+        assert env_file.read_text() == expected
+
     stage = script("deploy-s3-cloudfront", "build", "Validate and stage site files")
     env = {"SOURCE": "dist", "GITHUB_WORKSPACE": str(f.root), "EXCLUDES": "private/*"}
     dist = f.root / "dist"
@@ -93,9 +107,11 @@ def site(f):
     assert [path.name for path in Path(output).iterdir()] == ["index.html"]
 
     validate = script("deploy-s3-cloudfront", "deploy", "Validate deployment inputs and artifact")
-    fixed_type = json.dumps([{"path": "index.html", "content_type": "text/html"}])
+    f.run(validate, SOURCE=output, FIXUPS="", OVERRIDES="")
+    (Path(output) / "public0.html").write_text("public fixture\n")
+    fixed_type = json.dumps([{"path": "public0.html", "content_type": "text/html"}])
     f.run(validate, SOURCE=output, FIXUPS=fixed_type, OVERRIDES="")
-    f.run(validate, SOURCE=output, FIXUPS=fixed_type.replace("index.html", "../index.html"), OVERRIDES="", status=1)
+    f.run(validate, SOURCE=output, FIXUPS=fixed_type.replace("public0.html", "../public0.html"), OVERRIDES="", status=1)
 
     sync = script("deploy-s3-cloudfront", "deploy", "Sync to S3 (multi-pass with cache-control overrides)")
     f.mock("aws", 'printf "%s\\n" "$*" >> calls\n')
