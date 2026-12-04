@@ -74,5 +74,9 @@ jobs:
             | .id
           ')
           test -n "$job_id"
-          log=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs")
-          grep -E 'pilot_test\.go:[0-9]+: intentional pilot failure reached Go CI logs' <<< "$log"
+          log=$(gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs")
+          if ! grep -Eq 'pilot_test\.go:[0-9]+: intentional pilot failure reached Go CI logs' <<< "$log"; then
+            echo 'The intentional Go test failure is missing from the job log.'
+            exit 1
+          fi
+          echo 'The intentional Go test failure reached the job log.'
