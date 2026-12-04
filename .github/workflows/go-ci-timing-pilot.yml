@@ -1,0 +1,56 @@
+name: Go CI timing pilot
+
+on:
+  push:
+    branches: [pilot/go-ci-timing-102]
+
+permissions:
+  contents: read
+
+jobs:
+  standard:
+    uses: ./.github/workflows/go-ci.yml
+    with:
+      runs_on: ubuntu-latest
+      working_directory: .github/go-ci-timing-pilot
+      govulncheck: false
+      post_command: |
+        grep -F 'Time to first Go test event:' "$RUNNER_TEMP/go-ci-tests.md"
+        grep -F '### Slowest Go packages' "$RUNNER_TEMP/go-ci-tests.md"
+        grep -F 'example.invalid/timing-pilot • TestSlow' "$RUNNER_TEMP/go-ci-tests.md"
+        grep -E '^\| Test \| [0-9]+s \| 0 \|' "$RUNNER_TEMP/go-ci-phases.md"
+
+  custom:
+    uses: ./.github/workflows/go-ci.yml
+    with:
+      runs_on: ubuntu-latest
+      working_directory: .github/go-ci-timing-pilot
+      govulncheck: false
+      test_command: |
+        echo 'Pilot custom command'
+        go test -json -race ./...
+      post_command: |
+        grep -F 'Time to first Go test event:' "$RUNNER_TEMP/go-ci-tests.md"
+        grep -F 'example.invalid/timing-pilot • TestSlow' "$RUNNER_TEMP/go-ci-tests.md"
+
+  expected-failure:
+    uses: ./.github/workflows/go-ci.yml
+    with:
+      runs_on: ubuntu-latest
+      working_directory: .github/go-ci-timing-pilot
+      govulncheck: false
+      env_json: '{"TIMING_PILOT_FAIL":"1"}'
+
+  verify:
+    needs: [standard, custom, expected-failure]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      STANDARD: ${{ needs.standard.result }}
+      CUSTOM: ${{ needs.custom.result }}
+      EXPECTED_FAILURE: ${{ needs.expected-failure.result }}
+    steps:
+      - name: Verify pilot outcomes
+        run: |
+          printf 'Standard: %s\nCustom: %s\nIntentional failure: %s\n' "$STANDARD" "$CUSTOM" "$EXPECTED_FAILURE"
+          [[ "$STANDARD" == success && "$CUSTOM" == success && "$EXPECTED_FAILURE" == failure ]]
