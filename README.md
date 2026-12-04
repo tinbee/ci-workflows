@@ -203,7 +203,7 @@ jobs:
 | `coverage_artifact_path`  | string | `""`                               | Multi-line glob paths uploaded as the coverage artifact (e.g. `packages/*/coverage`). Empty skips the upload. Only used during a coverage run.                                                                         |
 | `coverage_artifact_name`  | string | `"coverage"`                       | Name of the uploaded coverage artifact.                                                                                                                                                                                |
 | `coverage_retention_days` | number | `14`                               | Retention (days) for the coverage artifact.                                                                                                                                                                            |
-| `env_json`                | string | `"{}"`                             | JSON object of env vars exported to `$GITHUB_ENV`.                                                                                                                                                                     |
+| `env_json`                | string | `"{}"`                             | JSON object of one-line env vars exported to `$GITHUB_ENV`.                                                                                                                                                            |
 | `timeout_minutes`         | number | `15`                               | Job timeout.                                                                                                                                                                                                           |
 | `turbo_api`               | string | `""`                               | Turbo Remote Cache API URL (typically `vars.TURBO_API`). Empty runs without remote cache.                                                                                                                              |
 | `turbo_team`              | string | `""`                               | Turbo Remote Cache team slug (typically `vars.TURBO_TEAM`).                                                                                                                                                            |
@@ -263,7 +263,7 @@ jobs:
 | `setup_pnpm`    | boolean | `true`                                          | Set up pnpm + `cache: pnpm`. Set `false` for npm/yarn consumers (then override `build_command`). |
 | `build_command` | string  | `pnpm install --frozen-lockfile` + `pnpm build` | Multi-line bash. npm consumers override (e.g. `npm ci && npm run build`).                        |
 | `artifact_path` | string  | `"dist"`                                        | Directory uploaded as the Pages artifact.                                                        |
-| `env_json`      | string  | `"{}"`                                          | JSON object exported to the build via `$GITHUB_ENV` (e.g. `VITE_*`).                             |
+| `env_json`      | string  | `"{}"`                                          | JSON object of one-line env vars exported to the build via `$GITHUB_ENV` (e.g. `VITE_*`).        |
 
 No secrets — GitHub Pages auth is the built-in `GITHUB_TOKEN` via the `pages: write` + `id-token: write` permissions the caller grants. The `build` job fails fast if the build doesn't produce a non-empty `artifact_path`.
 
