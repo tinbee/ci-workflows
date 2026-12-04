@@ -207,23 +207,39 @@ jobs:
           }
           BASH
           cat > "$RUNNER_TEMP/go-ci-tests.py" <<'PYTHON'
-          import collections
+          import heapq
           import html
+          import itertools
           import json
           import math
           import os
           import re
+          import shutil
           import sys
+          import tempfile
           import time
 
           render = sys.argv[1] == "true"
           package_line = re.compile(r"^(?:ok|FAIL)\s+(\S+)\s+(\d+(?:\.\d+)?)s(?:\s|$)")
-          package_status = re.compile(r"^(?:ok|\?)\s+")
-          package_output = collections.defaultdict(list)
+          package_status = re.compile(r"^(?:ok|\?)\s+(\S+)\s+")
+          spool = tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) if render else None
+          spool_ids = itertools.count()
+          pending = {}
           packages = []
           tests = []
           started_at = time.monotonic()
           first_test = None
+
+          def record(rows, item):
+              if len(rows) < 10:
+                  heapq.heappush(rows, item)
+              else:
+                  heapq.heappushpop(rows, item)
+
+          def replay(path):
+              with open(path, "rb") as output:
+                  shutil.copyfileobj(output, sys.stdout.buffer, length=65536)
+              sys.stdout.buffer.flush()
 
           def command_output(path, finished):
               # A child can inherit the command's output file. Once the command
@@ -263,7 +279,7 @@ jobs:
               if not isinstance(event, dict):
                   if match := package_line.match(line):
                       package, elapsed = match.groups()
-                      packages.append((float(elapsed), package))
+                      record(packages, (float(elapsed), package))
                   continue
 
               action = event.get("Action")
@@ -275,25 +291,35 @@ jobs:
                   first_test = time.monotonic() - started_at
               if isinstance(package, str) and action in ("pass", "fail") and type(elapsed) in (int, float) and 0 <= elapsed < math.inf:
                   if isinstance(test, str):
-                      tests.append((elapsed, f"{package} • {test}"))
+                      record(tests, (elapsed, f"{package} • {test}"))
                   elif test is None:
-                      packages.append((elapsed, package))
+                      record(packages, (elapsed, package))
 
               if not render:
                   continue
               if action == "output" and isinstance(package, str) and isinstance(output, str):
-                  package_output[package].append(output)
+                  if package not in pending:
+                      pending[package] = (os.path.join(spool.name, str(next(spool_ids))), "")
+                  path, status = pending[package]
+                  with open(path, "ab") as detail:
+                      detail.write(output.encode("utf-8", errors="replace"))
+                  if test is None and (match := package_status.match(output)) and match[1] == package:
+                      pending[package] = (path, output)
               elif action == "build-output" and isinstance(output, str):
                   print(output, end="", flush=True)
-              elif isinstance(package, str) and test is None and action in ("pass", "fail", "skip"):
-                  lines = package_output.pop(package, [])
-                  if action != "fail":
-                      lines = [line for line in lines if package_status.match(line)]
-                  print("".join(lines), end="", flush=True)
+              elif isinstance(package, str) and package in pending and test is None and action in ("pass", "fail", "skip"):
+                  path, status = pending.pop(package)
+                  if action == "fail":
+                      replay(path)
+                  else:
+                      print(status, end="", flush=True)
+                  os.unlink(path)
 
           # A test command can terminate before Go emits a final package event.
-          for lines in package_output.values():
-              print("".join(lines), end="", flush=True)
+          if spool is not None:
+              for path, _ in pending.values():
+                  replay(path)
+              spool.cleanup()
 
           with open(sys.argv[2], "w", encoding="utf-8") as summary:
               if first_test is not None:
@@ -302,7 +328,7 @@ jobs:
                   if not rows:
                       continue
                   print(f"\n### {label}\n\n| Name | Elapsed |\n| --- | ---: |", file=summary)
-                  for elapsed, name in sorted(rows, reverse=True)[:10]:
+                  for elapsed, name in sorted(rows, reverse=True):
                       name = html.escape(" ".join(name.split())[:250]).replace("|", "&#124;")
                       print(f"| <code>{name}</code> | {elapsed:.3f}s |", file=summary)
           PYTHON
@@ -571,7 +597,8 @@ jobs:
           source "$RUNNER_TEMP/go-ci-timing.sh"
           time_phase "Test"
           export GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1"
-          if ! command -v python3 >/dev/null || ! test_log=$(mktemp "$RUNNER_TEMP/go-ci-test-log.XXXXXX"); then
+          if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 \
+            || ! test_log=$(mktemp "$RUNNER_TEMP/go-ci-test-log.XXXXXX"); then
             bash -e -c "$GO_CI_TEST_COMMAND"
             exit
           fi
@@ -710,4 +737,4 @@ jobs:
             if [ -f "$RUNNER_TEMP/go-ci-tests.md" ]; then
               cat "$RUNNER_TEMP/go-ci-tests.md"
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

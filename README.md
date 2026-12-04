@@ -279,8 +279,9 @@ The job summary shows wall time and exit status for the workflow's shell checks,
 plus the Go cache status. The test step lists the slowest packages and individual
 tests when timing data is available. The standard race test command emits test
 events automatically. Custom commands keep their output format and can use
-`go test -json` to include individual test timings. GitHub's job view shows
-runner setup and action step timings.
+`go test -json` to include individual test timings. On runners without Python 3.8
+or newer, the test command runs with its original output and the summary includes
+the command duration. GitHub's job view shows runner setup and action step timings.
 
 #### Caller example
 

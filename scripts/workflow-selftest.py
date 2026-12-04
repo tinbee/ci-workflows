@@ -178,9 +178,10 @@ def go_ci_timing(f):
     summarize = script("go-ci", "CI", "Summarize Go CI timing")
     summary = f.root / "summary.md"
     package = "example.invalid/module"
+    detail = "assertion failed\n" + ("more failure detail\n" * 4_000)
     events = [
         {"Action": "run", "Package": package, "Test": "TestSlow/a|b"},
-        {"Action": "output", "Package": package, "Output": "assertion failed\n"},
+        {"Action": "output", "Package": package, "Output": detail},
         {"Action": "fail", "Package": package, "Test": "TestSlow/a|b", "Elapsed": 2.5},
         {"Action": "output", "Package": package, "Output": f"FAIL\t{package}\t3.123s\n"},
         {"Action": "fail", "Package": package, "Elapsed": 3.123},
@@ -193,9 +194,10 @@ def go_ci_timing(f):
       exit 7
     ''')
     output = f.run(test, status=7, GO_CI_TEST_COMMAND="go test -race ./...", GOFLAGS="-mod=vendor")
-    assert output == f"assertion failed\nFAIL\t{package}\t3.123s\n"
-    f.run(summarize, GO_CACHE_HIT="true", GO_PRIVATE_MODULES="false", GITHUB_STEP_SUMMARY=str(summary))
+    assert output == f"{detail}FAIL\t{package}\t3.123s\n"
+    summary_log = f.run(summarize, GO_CACHE_HIT="true", GO_PRIVATE_MODULES="false", GITHUB_STEP_SUMMARY=str(summary))
     report = summary.read_text()
+    assert summary_log == report
     assert "Go cache: hit" in report
     assert "| Test | " in report and "s | 7 |" in report
     assert "Time to first Go test event:" in report
@@ -241,6 +243,10 @@ def go_ci_timing(f):
     # A reporter failure can't change the exit status of a passing command.
     (f.root / "go-ci-tests.py").write_text("raise SystemExit(9)\n")
     assert f.run(test, GO_CI_TEST_COMMAND="echo still logged") == "still logged\n"
+
+    f.mock("python3", '[[ "$1" == -c ]]\nexit 1\n')
+    f.mock("go", '[[ "$*" == "test -race ./..." ]]\necho original output\nexit 7\n')
+    assert f.run(test, status=7, GO_CI_TEST_COMMAND="go test -race ./...") == "original output\n"
 
 
 def review(f):
