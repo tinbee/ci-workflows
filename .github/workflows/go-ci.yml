@@ -230,20 +230,26 @@ jobs:
               # returns, read only the bytes already present and stop.
               with open(path, "rb") as output:
                   end = None
+                  partial = bytearray()
                   while True:
                       position = output.tell()
                       if end is None and os.path.exists(finished):
                           end = os.fstat(output.fileno()).st_size
                       if end is not None and position >= end:
-                          return
-                      raw = output.readline(-1 if end is None else end - position)
-                      if raw.endswith(b"\n") or end is not None:
-                          if not raw:
-                              return
-                          yield raw
+                          break
+                      remaining = 65536 if end is None else min(65536, end - position)
+                      raw = output.readline(remaining)
+                      if raw:
+                          partial.extend(raw)
+                          if raw.endswith(b"\n"):
+                              yield bytes(partial)
+                              partial.clear()
+                      elif end is not None:
+                          break
                       else:
-                          output.seek(position)
                           time.sleep(0.05)
+                  if partial:
+                      yield bytes(partial)
 
           for raw in command_output(sys.argv[3], sys.argv[4]):
               line = raw.decode("utf-8", errors="replace")
@@ -596,7 +602,8 @@ jobs:
           fi
           if ! wait "$reporter"; then
             # Preserve the original output if the timing reporter failed.
-            size=$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$test_log")
+            echo '::warning::Go test timing reporter failed. Replaying the captured test log.' >&2
+            size=$(stat -c %s "$test_log" 2>/dev/null || stat -f %z "$test_log")
             head -c "$size" "$test_log"
           fi
           rm -f "$test_log" "$test_log.done"
