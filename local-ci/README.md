@@ -1,6 +1,6 @@
 # local-ci
 
-A repo's CI checks, then the cold-context Claude review, run on a commit **before it is
+A repo's CI checks and a cold-context review run on a commit **before it is
 pushed**, each in a throwaway container. GitHub CI still runs on the push and stays the merge
 gate. This exists so review rounds happen before CI, instead of each round waiting on a CI
 run and a label.
@@ -9,6 +9,31 @@ run and a label.
 make local-ci                                        # checks + review of HEAD against origin/main
 scripts/local-ci.sh accept <sha> "<why it is wrong>"  # override a fail-review
 ```
+
+Claude is the default reviewer. On a trusted Local CI machine, set
+`LOCAL_CI_REVIEWER=codex` to use Codex with a ChatGPT subscription session.
+From the `ci-workflows` checkout, sign in to the review container once:
+
+```sh
+docker build -t local-ci-codex-review -f review/local/codex.Dockerfile review
+docker run --rm --mount type=volume,source=local-ci-codex-auth,target=/home/node/.codex \
+  local-ci-codex-review login
+```
+
+Enable device code login in your ChatGPT security settings and enter the code
+from the terminal in your browser. The runner keeps the refreshed session in
+the `local-ci-codex-auth` volume. Repeat the login command on that machine if
+Codex can no longer refresh it. Keep the volume private and persist it on the
+runner. The checks containers have no access to the volume.
+
+In the consumer checkout, run `LOCAL_CI_REVIEWER=codex make local-ci` or
+`LOCAL_CI_REVIEWER=codex pnpm local-ci`, depending on its normal entry point.
+The Docker host must allow Codex to create an inner user namespace for its
+read-only tools. Local CI verifies that isolation before running checks.
+Codex gets literal `project_context` from merged review workflow callers and
+standard `docs/review-rules` from the
+reviewed commit's common history with `origin/main`. Fetch that branch if
+the checkout is missing the common commit.
 
 Exit `0` pass, `1` checks failed, `2` blocking findings, `3` could not run. The result, with
 findings, timings and the review's cost, is in `$(git rev-parse --git-common-dir)/local-ci/<sha>/result.json`.
@@ -136,11 +161,11 @@ structured ending, the shared `review-rules/` and the caller's `project_context`
 | | checks | review |
 | --- | --- | --- |
 | code | the commit (a git bundle) | the commit and its diff |
-| network | `--internal`, one per job; a proxy allows `checks-allow.txt` (vuln.go.dev for govulncheck, binaries.prisma.sh for Prisma's engines, fonts.googleapis.com and fonts.gstatic.com for `next/font/google`) | `--internal`; a proxy allows `api.anthropic.com` |
+| network | `--internal`, one per job; a proxy allows `checks-allow.txt` (vuln.go.dev for govulncheck, binaries.prisma.sh for Prisma's engines, fonts.googleapis.com and fonts.gstatic.com for `next/font/google`) | `--internal`; the proxy allows `api.anthropic.com` for Claude or `chatgpt.com` and `auth.openai.com` for Codex |
 | Go modules | pre-fetched **on the host** with its own credentials, mounted read-only as `GOPROXY=file://`, and nothing else: every module in the commit (each `go.mod`), and each `go run`/`go install <path>@<version>` in the job's go-ci commands and `after` script, which must name an exact version | none |
 | npm packages | a copy, made for this run, of the repository's package caches (the Docker volume `local-ci-pnpm-<checkout-key>`: the pnpm store, and for an inline job an npm cache too); every install is offline | none |
-| credentials | none | the Claude token only |
-| tools | Go at go.mod's version (its `toolchain` line if it has one, else its `go` line), and buf, sqlc, golangci-lint, govulncheck as ci.yml asks | Read/Glob/Grep; none of the commit's own Claude config |
+| credentials | none | Claude receives its setup token. Codex receives the ChatGPT session volume, and its tool sandbox denies access to the session file. |
+| tools | Go at go.mod's version (its `toolchain` line if it has one, else its `go` line), and buf, sqlc, golangci-lint, govulncheck as ci.yml asks | Claude has Read, Glob, and Grep. Codex has read-only sandboxed commands with networking disabled. |
 
 Every host in `checks-allow.txt` serves fixed files: code in the commit can read from them,
 but cannot pass data through them to anyone. A host that fetches on a caller's behalf or

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# local-ci: CI's checks, then a cold-context Claude review, on one commit, each in a throwaway
+# local-ci: CI's checks, then a cold-context review, on one commit, each in a throwaway
 # container, before it is pushed. GitHub CI still runs on the push and stays the merge gate;
 # this exists so review rounds happen before CI instead of each waiting on a CI run.
 #
@@ -25,11 +25,12 @@
 #           hosts: vuln.go.dev and the like). For a node-pnpm-ci job, a copy of the repository's pnpm store, which
 #           a fetch container filled from the lockfile alone (it alone reaches the npm
 #           registry, and runs nothing of the commit's). No credential.
-#   review  the commit, its diff, the shared rules and the Claude token; Read, Glob and Grep
-#           only; through a proxy, only api.anthropic.com. The token never enters the
-#           container that runs the commit's code.
+#   review  the commit, its diff, the shared rules and the selected review credential.
+#           Only the review container receives the credential. The review tools have
+#           read-only access to the snapshot, and the proxy allows only provider hosts.
 #
-# Env: LOCAL_CI_CLAUDE_TOKEN (required): a `claude setup-token` token. It reaches the review
+# Env: LOCAL_CI_REVIEWER: claude (default) or codex (signed-in reviewer container).
+#      LOCAL_CI_CLAUDE_TOKEN (Claude only): a `claude setup-token` token. It reaches the review
 #        container as CLAUDE_CODE_OAUTH_TOKEN; never export it on the host under that name,
 #        where it would replace the login of every interactive `claude`.
 #      LOCAL_CI_MODEL (opus), LOCAL_CI_EFFORT (high): the review's model, as the label's.
@@ -167,7 +168,7 @@ if [ "${LOCAL_CI_DEADLINE_ACTIVE:-}" != 1 ]; then
   export LOCAL_CI_DEADLINE_ACTIVE=1
   exec perl "$shared/local-ci/deadline.pl" "${LOCAL_CI_TIMEOUT_SECONDS:-3600}" bash "$0" run "$@"
 fi
-MODEL="${LOCAL_CI_MODEL:-opus}"
+reviewer="${LOCAL_CI_REVIEWER:-claude}"
 EFFORT="${LOCAL_CI_EFFORT:-high}"
 repo_name="$(basename -s .git "$(git remote get-url origin 2>/dev/null || git rev-parse --show-toplevel)")"
 repo_key="$(printf '%s\n%s\n' "$results" "${LOCAL_CI_WORKSPACE_ID:-}" | git hash-object --stdin)"
@@ -202,6 +203,32 @@ finish_result() {
 }
 trap finish_result EXIT
 
+review_network_allow="$shared/review/local/proxy-allow.txt"
+case "$reviewer" in
+  claude)
+    MODEL="${LOCAL_CI_MODEL:-opus}"
+    review_dockerfile=review.Dockerfile
+    review_tag=local-ci-review
+    review_options=(-e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 -e CLAUDE_CODE_OAUTH_TOKEN)
+    [ -n "${LOCAL_CI_CLAUDE_TOKEN:-}" ] || die "LOCAL_CI_CLAUDE_TOKEN is not set (a 'claude setup-token' token)"
+    ;;
+  codex)
+    [ -z "${LOCAL_CI_WORKSPACE_ID:-}${LOCAL_CI_AUTHORIZED_GOPROXY:-}" ] \
+      || die "Codex account reviews require a trusted Local CI runner"
+    [[ "$EFFORT" =~ ^[a-z]+$ ]] || die "LOCAL_CI_EFFORT must be a Codex reasoning effort"
+    cd "$(git rev-parse --show-toplevel)"
+    MODEL="${LOCAL_CI_MODEL:-}"
+    review_dockerfile=codex.Dockerfile
+    review_tag=local-ci-codex-review
+    review_network_allow="$shared/review/local/proxy-allow-codex.txt"
+    # The outer container holds no host paths. Bubblewrap creates an inner
+    # user namespace without gaining capabilities in the outer container.
+    review_options=(--cap-drop ALL --security-opt no-new-privileges --security-opt seccomp=unconfined
+      --mount 'type=volume,source=local-ci-codex-auth,target=/home/node/.codex')
+    ;;
+  *) die "LOCAL_CI_REVIEWER must be claude or codex" ;;
+esac
+
 for tool in docker jq yq; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done
@@ -232,9 +259,6 @@ fi
 if [ "$sha" = "$(git rev-parse HEAD)" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "local-ci: uncommitted changes are not part of ${sha:0:12} and are not checked" >&2
 fi
-
-# Fail before the checks, not after them, when the review could never run.
-[ -n "${LOCAL_CI_CLAUDE_TOKEN:-}" ] || die "LOCAL_CI_CLAUDE_TOKEN is not set (a 'claude setup-token' token)"
 
 # --- what to run: the commit's own .local-ci.yml and ci.yml, go-ci.yml's defaults at v1 -------
 # Both files come from the commit, which is untrusted. Each is parsed ONCE with a fixed yq
@@ -822,7 +846,7 @@ write_result() { # <status> <checks exit> <review json or null> <envelope json o
   at="$(date -u +%FT%TZ)"
   jq -n --arg sha "$sha" --arg base "$base" --arg status "$1" --argjson checks_exit "$2" \
     --argjson review "$3" --argjson envelope "$4" --arg model "$MODEL" --arg effort "$EFFORT" \
-    --arg at "$at" --arg id "$run_id" --arg workflow_sha "$workflow_sha" \
+    --arg at "$at" --arg id "$run_id" --arg workflow_sha "$workflow_sha" --arg provider "$reviewer" \
     --arg workspace "${LOCAL_CI_WORKSPACE_ID:-}" --arg repo "$repo_key" \
     --arg workflow_ref "$resolved_ref" --arg runner "$runner_id" \
     --argjson checks_s "${checks_s:-0}" --argjson review_s "${review_s:-0}" \
@@ -833,7 +857,7 @@ write_result() { # <status> <checks exit> <review json or null> <envelope json o
       seconds: {checks: $checks_s, review: $review_s},
       checks: {exit: $checks_exit, jobs: $jobs},
       review: (if $review == null then null else $review + {
-        model: $model, effort: $effort,
+        provider: $provider, model: $model, effort: $effort,
         turns: $envelope.num_turns, cost_usd: $envelope.total_cost_usd} end)}' \
     > "$out/result.json.tmp"
   mv "$out/result.json.tmp" "$out/result.json"
@@ -849,11 +873,12 @@ write_result() { # <status> <checks exit> <review json or null> <envelope json o
 # By tree, not by history: a shallow clone cannot bundle a commit whose
 # parents it lacks. read-tree + checkout-index run no hooks and, unlike `git archive`, drop
 # nothing marked export-ignore.
-export_tree() { # <commit> <dir>
-  local idx="$work/index"
-  GIT_INDEX_FILE="$idx" git read-tree "$1"
-  GIT_INDEX_FILE="$idx" git checkout-index -a -f --prefix="$2/"
-  rm -f "$idx"
+export_tree() { # <commit> <destination>
+  local idx="$work/index" rc=0
+  { GIT_INDEX_FILE="$idx" git read-tree "$1" &&
+    GIT_INDEX_FILE="$idx" git checkout-index -a -f --prefix="$2/"; } || rc=$?
+  rm -f "$idx" || return $?
+  return "$rc"
 }
 mkdir -p "$work/review"
 export_tree "$sha" "$work/tree" || die "could not export the files of $sha"
@@ -861,15 +886,63 @@ cp -R "$work/tree" "$work/review/tree"
 git diff "$base" "$sha" > "$work/review/pr.diff"
 git diff --name-only "$base" "$sha" > "$work/review/files.txt"
 cp -R "$shared/review-rules" "$work/review/"
-git show "$sha:.github/workflows/claude-review.yml" 2>/dev/null \
-  | yq -r '.jobs."claude-review".with.project_context // ""' > "$work/review/project_context.txt" 2>/dev/null \
-  || : > "$work/review/project_context.txt"
+context_out="$work/review/project_context.txt"
+if [ "$reviewer" = codex ]; then
+  context_ref="$(git merge-base refs/remotes/origin/main "$sha" 2>/dev/null)" \
+    || die "could not find merged Codex review context; fetch origin/main and deepen the checkout if needed"
+  context_entries="$work/merged-context.jsonl"
+  : > "$context_entries"
+  git ls-tree --full-tree -r -z --name-only "$context_ref" -- .github/workflows > "$work/merged-workflows" \
+    || die "could not list merged review workflows"
+  while IFS= read -r -d '' workflow; do
+    case "${workflow#.github/workflows/}" in
+      */*) continue ;; # GitHub Actions ignores workflow subdirectories.
+      *.yml | *.yaml) ;;
+      *) continue ;;
+    esac
+    git show "$context_ref:$workflow" | yq -o json '.' | jq -c '
+      (.jobs // {})[]
+      | select((.uses // "") | startswith("tinbee/ci-workflows/.github/workflows/claude-review.yml@"))
+      | .with.project_context // empty' >> "$context_entries" \
+      || die "could not read merged review workflow $workflow"
+  done < "$work/merged-workflows"
+  # shellcheck disable=SC2016 # Match the literal GitHub expression opener in jq.
+  jq -ers 'if all(.[]; type == "string" and (contains("${{") | not))
+    then map(select(length > 0)) | unique | join("\n\n") else empty end' \
+    "$context_entries" > "$context_out" || die "Codex Local CI requires literal project_context in merged workflows"
+
+  # Get the original rule bytes without applying archive attributes, checkout
+  # filters or symlinks from either tree.
+  rules_root="$work/review/.trusted-project"
+  mkdir "$rules_root"
+  git ls-tree --full-tree -r -z "$context_ref" -- docs/review-rules > "$work/merged-rules" \
+    || die "could not list merged project rules"
+  while IFS= read -r -d '' entry; do
+    metadata="${entry%%$'\t'*}"
+    rule_path="${entry#*$'\t'}"
+    case "$metadata" in
+      '100644 blob '* | '100755 blob '*) ;;
+      *) continue ;;
+    esac
+    mkdir -p -- "$rules_root/${rule_path%/*}"
+    git cat-file blob "${metadata##* }" > "$rules_root/$rule_path" \
+      || die "could not read merged rule file $rule_path"
+  done < "$work/merged-rules"
+else
+  git show "$sha:.github/workflows/claude-review.yml" 2>/dev/null \
+    | yq -r '.jobs."claude-review".with.project_context // ""' > "$context_out" 2>/dev/null \
+    || : > "$context_out"
+fi
 
 state images
 review_image="local-ci-run:$ns.1"
 proxy_image="local-ci-run:$ns.2"
-docker build "${build_cpus[@]}" -q -t local-ci-review -t "$review_image" -f "$shared/review/local/review.Dockerfile" "$shared/review" >/dev/null \
+docker build "${build_cpus[@]}" -q -t "$review_tag" -t "$review_image" -f "$shared/review/local/$review_dockerfile" "$shared/review" >/dev/null \
   || die "could not build the review image"
+if [ "$reviewer" = codex ]; then
+  docker run "${run_cpus[@]}" --rm --label "local-ci.run=$ns" --network none \
+    "${review_options[@]}" "$review_image" check || die "Codex review preflight failed"
+fi
 docker build "${build_cpus[@]}" -q -t local-ci-proxy -t "$proxy_image" -f "$shared/review/local/proxy.Dockerfile" "$shared/review" >/dev/null \
   || die "could not build the proxy image"
 
@@ -1504,17 +1577,16 @@ echo "local-ci: checks passed (${checks_s}s${reused:+; reused: $reused})" >&2
 
 # --- review -----------------------------------------------------------------------------------
 state review
-echo "local-ci: review of ${base:0:12}...${sha:0:12} with $MODEL ($EFFORT) (log: $out/review.log)" >&2
+echo "local-ci: review of ${base:0:12}...${sha:0:12} with $reviewer ${MODEL:-default} ($EFFORT) (log: $out/review.log)" >&2
 t0=$SECONDS
 docker network create --internal --label "local-ci.run=$ns" "$ns-review" >/dev/null
-start_proxy "$ns-review" "$ns-review-proxy" "$shared/review/local/proxy-allow.txt"
+start_proxy "$ns-review" "$ns-review-proxy" "$review_network_allow"
 
 # NONESSENTIAL_TRAFFIC off: telemetry and update checks would only be refused at the proxy.
-if (ulimit -f 32768; tar -C "$work/review" -cf - . | CLAUDE_CODE_OAUTH_TOKEN="$LOCAL_CI_CLAUDE_TOKEN" docker run "${run_cpus[@]}" --rm -i \
+if (ulimit -f 32768; tar -C "$work/review" -cf - . | CLAUDE_CODE_OAUTH_TOKEN="${LOCAL_CI_CLAUDE_TOKEN:-}" docker run "${run_cpus[@]}" --rm -i \
   --label "local-ci.run=$ns" --network "$ns-review" \
   -e HTTPS_PROXY=http://proxy:8888 -e HTTP_PROXY=http://proxy:8888 \
-  -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-  -e CLAUDE_CODE_OAUTH_TOKEN -e SHA="$sha" -e BASE="$base" -e MODEL="$MODEL" -e EFFORT="$EFFORT" \
+  "${review_options[@]}" -e SHA="$sha" -e BASE="$base" -e MODEL="$MODEL" -e EFFORT="$EFFORT" \
   "$review_image" > "$out/review.raw.json" 2> "$out/review.log"); then
   review_exit=0
 else
