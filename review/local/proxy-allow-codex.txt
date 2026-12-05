@@ -1,0 +1,2 @@
+auth.openai.com
+chatgpt.com

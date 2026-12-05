@@ -169,6 +169,10 @@ case "$sub" in
       *) printf '["sha256:%s"] {} linux/arm64\n' "$content" ;;
     esac ;;
   run)
+    if [ "${!#}" = check ]; then
+      [ "${FAKE_CODEX_CHECK_FAIL:-}" != 1 ]
+      exit $?
+    fi
     job="" sha="" interactive=0 detach=0 review=0
     for a in "$@"; do
       case "$a" in
@@ -184,6 +188,10 @@ case "$sub" in
       tar -xf - -C "$d"
       echo "$sha" >>"$FAKE_STATE/reviewed.log"
       cp "$d/files.txt" "$FAKE_STATE/review-files.txt"
+      if [ -d "$d/.trusted-project" ]; then
+        cp "$d/project_context.txt" "$FAKE_STATE/review-project-context.txt"
+        cp "$d/.trusted-project/docs/review-rules/README.md" "$FAKE_STATE/review-project-rules.txt"
+      fi
       rm -rf "$d"
       if [ "${FAKE_REVIEW_BLOCKING:-}" = 1 ]; then
         f='[{"file":"x","line":1,"severity":"blocking","summary":"fake","failure_scenario":"f","fix":"f"}]'
@@ -219,6 +227,7 @@ unset LOCAL_CI_NO_REUSE LOCAL_CI_PARALLEL LOCAL_CI_MODEL LOCAL_CI_EFFORT LOCAL_C
 # Its own locks, never the host's: a real run on this machine must not wait on these, nor
 # these on it.
 export LOCAL_CI_CLAUDE_TOKEN=fake LOCAL_CI_SHARED="$SHARED" LOCAL_CI_LOCKS_DIR="$WORK/locks"
+unset LOCAL_CI_REVIEWER FAKE_CODEX_CHECK_FAIL
 
 # --- the consumer -------------------------------------------------------------------------------
 # Four jobs, the reusable ones first, so a run that skips a job also shifts the ones after it:
@@ -803,6 +812,48 @@ rm -f "$LOCKS/run-local-ci-held-$gone"
 run_on "$SHA" LOCAL_CI_CLAUDE_TOKEN=
 expect_rc "early rerun failure" 3
 is "early failure replaces the previous pass" "$(result "$SHA" .status)" '"error"'
+
+# Codex reuses the review path with its own container credential and preflight.
+change "Define the reusable review workflow" .github/workflows/claude-review.yml 'jobs:
+  review: {runs-on: ubuntu-latest}'
+change "Set merged review context in its caller" .github/workflows/review.yml 'jobs:
+  claude-review:
+    uses: tinbee/ci-workflows/.github/workflows/claude-review.yml@v1
+    with:
+      project_context: Trusted project context'
+change "Set merged review rules" docs/review-rules/README.md 'Trusted project rules'
+change "Exclude merged rules from release archives" .gitattributes 'docs/review-rules/README.md export-ignore'
+change "Add a fixture outside the top-level workflows" .github/workflows/fixtures/invalid.yml 'jobs: ['
+git update-ref refs/remotes/origin/main "$SHA"
+change "Revise proposed context" .github/workflows/review.yml 'jobs:
+  claude-review:
+    uses: tinbee/ci-workflows/.github/workflows/claude-review.yml@v1
+    with:
+      project_context: Proposed project context'
+change "Revise proposed rules" docs/review-rules/README.md 'Proposed project rules'
+git config filter.review-rule.smudge 'sed s/Trusted/Transformed/'
+change "Configure a checkout filter in the proposed branch" .gitattributes 'docs/review-rules/README.md export-ignore filter=review-rule'
+: > "$FAKE_STATE/calls.log"
+run_on "$SHA" LOCAL_CI_REVIEWER=codex LOCAL_CI_CLAUDE_TOKEN=
+expect_rc "select Codex without a Claude token" 0
+is "store the selected provider" "$(result "$SHA" .review.provider)" '"codex"'
+is "Codex reads the merged context from the reusable workflow caller" "$(cat "$FAKE_STATE/review-project-context.txt")" 'Trusted project context'
+is "Codex receives merged rules without filters or export-ignore" "$(cat "$FAKE_STATE/review-project-rules.txt")" 'Trusted project rules'
+git config --unset filter.review-rule.smudge
+if grep -q '^build .*codex.Dockerfile ' "$FAKE_STATE/calls.log" &&
+   grep -q '^run .*local-ci-codex-auth.*\.1 check$' "$FAKE_STATE/calls.log" &&
+   grep -q '^run .*local-ci-codex-auth.*\.1$' "$FAKE_STATE/calls.log" &&
+   ! grep '^run ' "$FAKE_STATE/calls.log" | grep -vE '\.1( check)?$' | grep -q local-ci-codex-auth &&
+   ! grep -q CLAUDE_CODE_OAUTH_TOKEN "$FAKE_STATE/calls.log"; then
+  ok
+else
+  fail 'Codex did not isolate its credentials to the review image'
+fi
+run_on "$SHA" LOCAL_CI_REVIEWER=codex FAKE_CODEX_CHECK_FAIL=1
+expect_rc "refuse to run when the Codex preflight fails" 3
+is "preflight failure invalidates the earlier result" "$(result "$SHA" .status)" '"error"'
+run_on "$SHA" LOCAL_CI_REVIEWER=codex LOCAL_CI_WORKSPACE_ID=managed
+expect_rc "refuse a personal Codex session on a managed worker" 3
 
 # Worker jobs must use the proxy selected by the host and can hold no ambient fetch.
 change "worker CI" .github/workflows/ci.yml 'on: [push]
