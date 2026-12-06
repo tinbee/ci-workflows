@@ -301,7 +301,7 @@ jobs:
       - name: Review
         id: review
         if: steps.ci.outputs.result == 'success'
-        uses: anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+        uses: anthropics/claude-code-action/base-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6 # v1
         env:
           NODE_VERSION: '24'
         with:
