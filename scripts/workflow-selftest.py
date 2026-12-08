@@ -162,6 +162,36 @@ def bump(f):
     assert "Using existing PR" in f.run(patch, **env)
 
 
+def bump_extra_files(f):
+    patch = script("go-toolchain-bump", "bump", "Edit, commit, open the pull request")
+    # The step runs on Linux; BSD sed wants an argument after -i.
+    if subprocess.run(["sed", "--version"], capture_output=True).returncode:
+        f.mock("sed", '[[ "$1" = -i ]]\nshift\nexec /usr/bin/sed -i "" "$@"\n')
+    f.mock("git", ":\n")
+    f.mock("gh", '''
+      case "$1 $2" in
+        'pr create') echo 'https://example.invalid/pr/1' ;;
+        'pr list') ;;
+        api\\ *) echo 1 ;;
+        *) exit 99 ;;
+      esac
+    ''')
+    env = {"APP_SLUG": "fixture", "FIELD": "go", "OLD": "1.27.4", "NEW": "1.27.5",
+           "BRANCH": "go-toolchain/go1.27.5", "WORK_DIR": ".", "EXTRA_FILES": "notes.md",
+           "AUTO_MERGE": "false", "MERGE_METHOD": "squash"}
+    pinned = ["- Go {}.", "Go {}. Then more.", "ARG GO_VERSION={}", "{}", "{} {} {}", "{}. {}."]
+    longer = ["1.27.4.1", "11.27.4", "1.27.40", "0.1.27.4"]
+    notes = f.root / "notes.md"
+    (f.root / "go.mod").write_text("go 1.27.4\n")
+    notes.write_text("".join(line.replace("{}", "1.27.4") + "\n" for line in pinned + longer))
+    f.run(patch, **env)
+    assert notes.read_text() == "".join(line.replace("{}", "1.27.5") + "\n" for line in pinned + longer)
+
+    (f.root / "go.mod").write_text("go 1.27.4\n")
+    notes.write_text("".join(line + "\n" for line in longer))
+    assert "does not contain Go 1.27.4" in f.run(patch, **env, status=1)
+
+
 def generated(f):
     f.run('git init -q && mkdir generated && touch generated/old.go && git add . && git commit -qm initial')
     f.run(script("go-ci", "CI", "Prepare Go CI timing"))
@@ -282,7 +312,7 @@ def review(f):
 
 
 if __name__ == "__main__":
-    for check in [release, environment_exports, site, migration, bump, generated, go_ci_timing, review]:
+    for check in [release, environment_exports, site, migration, bump, bump_extra_files, generated, go_ci_timing, review]:
         with tempfile.TemporaryDirectory(prefix="workflows-selftest-") as directory:
             check(Fixture(directory))
         print(f"{check.__name__}: passed")

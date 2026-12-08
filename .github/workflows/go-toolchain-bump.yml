@@ -216,16 +216,21 @@ jobs:
               exit 1
             fi
 
+            # The old version, not as part of a longer number. A "." may follow it only
+            # when no digit does, so a version that ends a sentence still counts.
+            pin="(^|[^0-9.])${old_re}([^0-9.]|\\.([^0-9]|\$)|\$)"
             for f in "${extra[@]}"; do
               if [ ! -f "$f" ]; then
                 echo "::error::extra_files names ${f}, which does not exist."
                 exit 1
               fi
-              if ! grep -Eq "(^|[^0-9.])${old_re}([^0-9.]|\$)" "$f"; then
+              if ! grep -Eq "$pin" "$f"; then
                 echo "::error::${f} does not contain Go ${OLD}. Either it pins the version some other way, or it has drifted from go.mod; fix it or drop it from extra_files."
                 exit 1
               fi
-              sed -i -E "s/(^|[^0-9.])${old_re}([^0-9.]|\$)/\\1${NEW}\\2/g" "$f"
+              # Twice: a match consumes the character after it, which is the one the
+              # next version needs before it ("1.27.4 1.27.4").
+              sed -i -E -e "s/${pin}/\\1${NEW}\\2/g" -e "s/${pin}/\\1${NEW}\\2/g" "$f"
             done
 
             # Commit as the App's bot user, so the history says what made the change.
